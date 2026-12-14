@@ -516,8 +516,8 @@ class PoolCountsTests(unittest.TestCase):
                 {"auth_file": "/auth/expired.info", "token_expired": True},
                 {"auth_file": "/auth/err.info", "error": "sync failed"}]
         config = {"cred_pool": self.FakePool(entries, rows)}
-        with patch("app.health_endpoints.model_policy.credential_enabled",
-                   lambda cfg, entry: entry["account_key"] != "k2"):
+        with patch("app.health_endpoints.model_policy.snapshot",
+                   return_value={"credentials": {"k2": {"enabled": False}}}):
             counts = pool_counts(config)
         self.assertEqual(counts["total"], 5)
         self.assertEqual(counts["healthy"], 1)

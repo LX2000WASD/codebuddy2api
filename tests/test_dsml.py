@@ -9,7 +9,7 @@ straight into a 502. The repair restores the calls, keeps every other byte, and 
 names the request never declared.
 
 Ported from upstream tests/test_dsml.py; the gateway wiring test is rewritten here to use
-this repository's RegionRoutingTests fixture directly instead of upstream's module layout.
+this repository's RegionRoutingFixture directly instead of upstream's module layout.
 """
 import sys
 from pathlib import Path
@@ -285,7 +285,7 @@ class SSERepairerTests(unittest.TestCase):
         self.assertIn("tool_calls:opensource", "".join(out))   # 原样透出，不吞字节
 
 
-class GatewayTests(fixtures.RegionRoutingTests):
+class GatewayTests(fixtures.RegionRoutingFixture):
     """Feed DSML-markup SSE through the mocked upstream and assert repaired client output."""
 
     def setUp(self):

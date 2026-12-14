@@ -26,6 +26,21 @@ def _positive(value):
     return value if type(value) is int and 0 < value <= 2**53 - 1 else None
 
 
+def chat_output_limit(payload: dict) -> int | None:
+    """Resolve the public Chat token budget before routing."""
+    limit = None
+    for param in ("max_tokens", "max_completion_tokens"):
+        value = payload.get(param)
+        if value is None:
+            continue
+        if _positive(value) is None:
+            raise capability_error([("invalid_output_limit", param, f"{param} 必须是 1 到 2^53−1 之间的整数")])
+        if limit is not None and value != limit:
+            raise capability_error([("invalid_output_limit", param, "max_tokens 与 max_completion_tokens 的值必须相同")])
+        limit = value
+    return limit
+
+
 def sanitize_model(model):
     """Use an explicit schema so future private upstream fields cannot become public by accident."""
     result = {}
@@ -110,8 +125,6 @@ def describe_models(records):
         if profile not in PROFILES:
             continue
         clean = sanitize_model(model)
-        if not clean:
-            clean = {}  # Missing declarations must not look like unanimous support.
         if clean:
             if isinstance(model, SharedModel):
                 clean["catalog_source"] = {"kind": "shared", "profiles": sorted({p for p, _ in model.catalog_sources})}
@@ -126,10 +139,12 @@ def describe_models(records):
         variants = grouped.setdefault(profile, [])
         if clean not in variants:
             variants.append(clean)
-        declarations.append(clean)
+            # Missing declarations must count as unknown, not unanimous support.
+            declarations.append(clean)
     summary = {}
+    declared = [capabilities(model) for model in declarations]
     for key in ("images", "tools", "reasoning", "thinking_disable"):
-        values = [capabilities(model)[key] for model in declarations]
+        values = [row[key] for row in declared]
         known = {value for value in values if value is not None}
         summary[key] = ("mixed" if len(known) > 1 else "unknown" if not values or None in values else
                         "supported" if values[0] else "unsupported")
@@ -146,14 +161,15 @@ def describe_models(records):
 
 def entry_model(gateway, entry, name):
     profile = entry.get("profile")
+    upstream = gateway._upstream_model(name, profile)
     accounts = gateway.CONFIG.get("account_catalogs")
     if accounts is not None or gateway.CONFIG.get("model_cache") is not None:
         account = (accounts or {}).get(entry.get("account_key")) or {}
-        models = gateway._effective_account_scope(
-            account, "serves", model_id=gateway._upstream_model(name, profile)) if account.get("profile") == profile else []
+        if account.get("profile") != profile:
+            return None
+        models = gateway._effective_account_scope(account, "serves", model_id=upstream)
     else:
-        models = gateway._models_for_profile(profile, scope="serves", model_id=gateway._upstream_model(name, profile))
-    upstream = gateway._upstream_model(name, profile)
+        models = gateway._models_for_profile(profile, scope="serves", model_id=upstream)
     return next((model for model in models or [] if model.get("id") == upstream), None)
 
 
@@ -213,6 +229,9 @@ class Requirements:
         thinking = thinking_mode(payload or {}) if protocol == "messages" else None
         output = body.get("max_tokens")
         param = "max_output_tokens" if protocol == "responses" else "max_tokens"
+        if (protocol == "chat" and payload and payload.get("max_tokens") is None
+                and payload.get("max_completion_tokens") is not None):
+            param = "max_completion_tokens"
         if output is not None and _positive(output) is None:
             raise capability_error([("invalid_output_limit", param, "输出上限必须为正整数")])
         if effort is not None and (not isinstance(effort, str) or not effort):

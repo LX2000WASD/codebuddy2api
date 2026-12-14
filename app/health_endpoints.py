@@ -74,13 +74,14 @@ def pool_counts(config):
         return _zero_counts()
     counts = _zero_counts()
     counts["total"] = len(rows)
+    policy = model_policy.view(config)
     for row in rows:
         path = row.get("auth_file", "")
         entry = entries.get(path) or {}
         profile = entry.get("profile") or "unknown"
         bucket = counts["by_profile"].setdefault(profile, {"total": 0, "healthy": 0, "servable": False})
         bucket["total"] += 1
-        enabled = model_policy.credential_enabled(config, entry)
+        enabled = model_policy.credential_enabled(config, entry, policy)
         until = row.get("fail_until") or 0
         if not enabled:
             state = "disabled"

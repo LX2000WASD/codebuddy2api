@@ -467,7 +467,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(reopened._db.execute("PRAGMA user_version").fetchone()[0], 3)
 
 
-class MediaRoutingTests(fixtures.RegionRoutingTests):
+class MediaRoutingTests(fixtures.RegionRoutingFixture):
     """Endpoint behaviour against a mocked media upstream."""
 
     def setUp(self):

@@ -19,13 +19,9 @@ from tests.admin_session import credentials, login as session_login
 from tests import test_region_routing as fixtures
 
 
-class CredentialActionTests(unittest.TestCase):
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
-
+class CredentialActionTests(fixtures.RegionRoutingFixture):
     def setUp(self):
-        fixtures.RegionRoutingTests.setUp(self)
+        super().setUp()
         self.control = ControlStore(self.root / "control.sqlite3")
         admin_account.save(self.control, admin_account.new("admin", "synthetic-management-key", "user"))
         self.audit = AuditStore(self.root / "audit.sqlite3")
@@ -216,15 +212,11 @@ class CredentialActionTests(unittest.TestCase):
             self.assertTrue(self.post("checkin")["ok"])
 
 
-class ResetCooldownTests(unittest.TestCase):
+class ResetCooldownTests(fixtures.RegionRoutingFixture):
     """The admin reset is the supported replacement for restarting the gateway to clear one."""
 
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
-
     def setUp(self):
-        fixtures.RegionRoutingTests.setUp(self)
+        super().setUp()
         converter.CONFIG.update(api_key="synthetic-management-key", usage_daily_accounts={},
                                 usage_daily={}, cooldowns_path=self.root / "cooldowns.json")
         self.control = ControlStore(self.root / "control.sqlite3")

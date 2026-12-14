@@ -35,7 +35,7 @@ TOOL = {
 
 
 def body(messages, tools=None):
-    return {"model": "auto", "messages": deepcopy(messages), "tools": deepcopy(tools or [TOOL])}
+    return {"model": "auto", "messages": deepcopy(messages), "tools": deepcopy([TOOL] if tools is None else tools)}
 
 
 class ProjectionTests(unittest.TestCase):
@@ -98,6 +98,40 @@ class ProjectionTests(unittest.TestCase):
         result, stats = project_responses_chat_body(body([{"role": "user", "content": text}]))
         self.assertEqual(result["messages"][0]["content"], text)
         self.assertEqual(stats["harness_messages_projected"], 0)
+
+    def test_projection_preserves_nested_tool_metadata_and_input(self):
+        tool = {"type": "function", "function": {
+            "name": "lookup_data", "description": "Read sandbox data.", "title": "Data reader", "strict": True,
+            "parameters": {
+                "type": "object", "title": "Tool inputs", "description": "Read sandbox inputs.",
+                "properties": {
+                    "path": {"type": "string", "title": "Path", "description": "A path.",
+                             "enum": ["sandbox", "local"]},
+                    "list": {"type": "array", "items": {"type": "string", "description": "Item"}},
+                    "choice": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                    "mapping": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "description": {"type": "string", "title": "A description property"},
+                },
+                "required": ["path"], "additionalProperties": False,
+                "x-vendor": {"deep": {"schema": "must remain"}},
+            },
+        }}
+        for system in ("You are a helpful assistant.", "You are a coding agent running in the Codex CLI."):
+            messages = [{"role": "system", "content": system}, {"role": "user", "content": "Read a file."}]
+            for mode, limit in (("balanced", 40000), ("passthrough", 40000), ("balanced", 0)):
+                with self.subTest(system=system, mode=mode, limit=limit):
+                    payload = body(messages, [tool])
+                    result, stats = project_responses_chat_body(payload, mode=mode, max_item_bytes=limit)
+                    self.assertEqual(payload["messages"], messages)
+                    self.assertEqual(payload["tools"], [tool])
+                    self.assertEqual(result, payload)
+                    self.assertIs(result["tools"][0]["function"]["strict"], True)
+                    self.assertEqual(stats["mode"], mode)
+                    self.assertEqual(stats["original_tools"], 1)
+                    self.assertEqual(stats["projected_tools"], 1)
+                    self.assertGreater(stats["original_tool_chars"], 0)
+                    self.assertEqual(stats["original_tool_chars"], stats["projected_tool_chars"])
+
     def test_passthrough_does_not_change_messages_or_tools(self):
         messages = [
             {"role": "user", "content": "# AGENTS.md instructions\n<environment_context>volatile</environment_context>"},
@@ -320,7 +354,6 @@ class ProjectionTests(unittest.TestCase):
         self.assertEqual(stats["mode"], "balanced")
         self.assertEqual(stats["max_item_bytes"], 40000)
         self.assertEqual(stats["original_messages"], stats["projected_messages"])
-        self.assertEqual(stats["original_tools"], stats["projected_tools"])
 
 
 class ResponsesEndpointTests(unittest.TestCase):
@@ -373,11 +406,9 @@ class ResponsesEndpointTests(unittest.TestCase):
                 converter.CONFIG["responses_projection_mode"] = mode
                 self.captured.clear()
                 payload = self.request_payload(assistant_text, arguments, tool_output)
-                original = deepcopy(payload)
                 response = self.client.post("/v1/responses", json=payload)
                 self.assertEqual(response.status_code, 200, response.text)
                 self.assertEqual(response.headers["X-CodeBuddy-Responses-Projection"], mode)
-                self.assertEqual(payload, original)
                 self.assertEqual(len(self.captured), 1)
                 captured = self.captured[0]
                 self.assertEqual(captured["tools"][0]["function"]["parameters"], payload["tools"][0]["parameters"])

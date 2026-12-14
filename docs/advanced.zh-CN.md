@@ -69,8 +69,16 @@ Responses 投影与脱敏都不再修改工具定义或 schema：描述、参数
 
 `stream_mode` 默认 `compatible`，可通过 `--stream-mode compatible|realtime`、`CODEBUDDY2API_STREAM_MODE` 或 WebUI 枚举配置；显式 CLI/环境来源会锁定该项。所有生成请求（含非流式）均在选路前冻结模式及 `max_collect_bytes`，并记录所选模式。热更新只影响后续请求，不改变在途请求及换号；非流式仍返回聚合 JSON，客户端不能按请求覆盖模式。
 
-- `compatible` 保持现有行为：Responses 流式先聚合；Chat/Messages 带工具时先聚合，无工具时沿用上游增量。聚合结果先校验，再按片段重放。两种模式下，非流式请求始终走已校验的聚合路径。
+网关同时接受 Chat 增量和完整的助手 `choice.message` 快照。快照必须保留已有的非空正文、思考、拒绝文本和工具字段。聚合预算只计算新增的 UTF-8 字节，包括工具 ID、名称和参数。即使关闭字节限制，每轮也最多接受 256 个调用。
+
+并行调用按 `index` 或完全匹配的 ID 归属。只有既无索引又无 ID 的续片才能直接归入唯一的调用。有索引时，ID、名称和参数可同时分片。重复引用同一 ID 会确认调用身份；网关依据工具声明区分重复名称和同形分片。只有索引、名称和参数相容，且旧调用与快照行能双向唯一对应时，快照才可补全未确认的 ID 前缀。分片归属不明或快照矛盾时，网关不重新生成，也不执行该轮工具。
+
+- `compatible` 默认先聚合 Responses 流式请求及带工具的 Chat/Messages 流式请求，校验后再按片段重放。本地 `stream_tools` 开关可让客户端工具直接走增量流，跳过聚合和工具修复重试。两种模式下，非流式请求和网关执行的工具始终先聚合校验。
 - `realtime` 让三个协议都实时增量发送正文、拒绝、工具参数与思考，客户端能看到真实的思考时间轴；Responses 与 Anthropic 仍只产生一个逻辑思考项/块并使用稳定索引。`compatible` 保留旧行为：在正文开始前把思考合并成一个事件，会隐藏思考时间轴，并可能让客户端 TPS/首字指标虚高。适配器在参数阶段或结束标记处确认工具身份，缺失时暂缓工具输出；元数据分片按顺序追加，不按字符串前缀猜测，输出项开始后禁止更换身份。`max_collect_bytes` 约束所保留的 UTF-8 输出，`0` 不限制。
+
+直接增量输出时，工具索引保持不变，参数中第一个右花括号及其后续内容会等到终态校验通过才发送。首段前发现上游 SSE 异常，返回 HTTP 502；首段已发送则保留原 HTTP 状态，用流内错误代替成功终态。客户端不要根据未完成的事件执行工具。
+
+请求审计的 `attempts[].code` 用 `before_headers` 和 `read_interrupted` 区分响应头前的传输失败和读断；`invalid_sse` 表示帧格式错误，`invalid_tool_identity` 表示归属不明、身份冲突或缺失，`invalid_tool_arguments` 表示参数损坏或不完整。允许修复的聚合结果仍按已有预算重试，以 `tool_args_retry` / `tool_args_exhausted` 记录阶段和 token 数。
 
 实时 Messages 同时只打开一个内容块：当前工具仍增量输出，后续工具、正文或思考块可能等待上游结束，暂存事件字节计入 `max_collect_bytes`。尚未确认身份、未开始内容块的工具不会阻塞其它正文。
 
@@ -267,7 +275,9 @@ WebUI 可以直接上传文件；以下限制针对 `POST /admin/credentials` �
 
 `/v1/models` 保留原字段，增加 `capabilities`、`limits`、`metadata_by_profile`，管理接口及路由预览同步提供。能力状态为 `supported`、`unsupported`、`mixed`、`unknown`；限制含 `state`（`known`、`mixed`、`unknown`）和 `value`，仅已知且一致时返回数值。按产品保留不同账号的声明版本，但不公开账号身份。白名单覆盖说明、能力、窗口、思考选项、关联模型及参数建议；凭据、内部配置和带认证信息的 URL 不公开。上游声明不等于原生能力或实测保证，参数建议不自动覆盖请求。
 
-`model_capability_guard` 默认 `true`，可在 WebUI、`--model-capability-guard false` 或 `CODEBUDDY2API_MODEL_CAPABILITY_GUARD=false` 关闭。仅在现有绑定和当前免费优先范围内筛选，明确不兼容返回 400、不发上游；未知能力兼容放行，每条请求固定入口开关。检查图片、工具及历史、已声明思考选项，以及 `max_tokens` 输出上限（含 Responses 映射的 `max_output_tokens`）；不估算输入 token，不对 `max_completion_tokens` 改名或套用该上限，不转换 Anthropic 思考预算。关闭不绕过鉴权、目录授权、容量或大小限制。
+`model_capability_guard` 默认 `true`，可在 WebUI、`--model-capability-guard false` 或 `CODEBUDDY2API_MODEL_CAPABILITY_GUARD=false` 关闭。仅在现有绑定和当前免费优先范围内筛选，明确不兼容返回 400、不发上游；未知能力兼容放行，每条请求固定入口开关。检查图片、工具及历史、已声明思考选项，以及模型声明的 `maxOutputTokens`。Responses 使用 `max_output_tokens`，Anthropic 使用 `max_tokens`。网关不估算输入 token，也不转换 Anthropic 思考预算。关闭不绕过鉴权、目录授权、容量或大小限制。
+
+`/v1/chat/completions` 接受 `max_completion_tokens` 或 `max_tokens`，发往国内和国际上游时都只用 `max_tokens`。非空值必须是 1 到 2^53−1 之间的 JSON 整数；两项都有值时必须相等。即使关闭能力检查，无效值或冲突值仍返回 `400 invalid_request_error`。省略字段或传 `null` 都视为未提供；两项都未提供时，网关不发送输出上限。
 
 两种国际产品在选路后归并含图的连续 `user` 段，保留内容顺序和图片数据；国内请求、纯文本段及 system/assistant/tool 边界不变。消息级属性冲突或内容无法无损表达时返回 `400 / image_user_run_not_mergeable`，最终字节限制仍生效。图片兼容不随能力开关关闭，不增加重试，也不让文本模型获得原生视觉。
 

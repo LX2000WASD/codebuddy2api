@@ -133,7 +133,7 @@ class ChannelResponseTests(unittest.TestCase):
             self.assertIsNone(channel_fallback_url(url))
 
 
-class UpstreamCompatEndpointTests(fixtures.RegionRoutingTests):
+class UpstreamCompatEndpointTests(fixtures.RegionRoutingFixture):
     def setUp(self):
         super().setUp()
         self.channel_mode = None

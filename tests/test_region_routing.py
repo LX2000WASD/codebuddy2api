@@ -70,7 +70,9 @@ def chat_model_ids(response):
             if not item.get("media_kinds") and not item.get("embedding") and not item.get("rerank")}
 
 
-class RegionRoutingTests(unittest.TestCase):
+class RegionRoutingFixture(unittest.TestCase):
+    """Reusable synthetic accounts without the routing suite's test methods."""
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"CODEBUDDY_AUTH_DIR": str(self.root)}))
@@ -248,6 +250,8 @@ class RegionRoutingTests(unittest.TestCase):
         self.assertEqual(len(self.requests), before, "local rejection must not call any upstream")
         return response
 
+
+class RegionRoutingTests(RegionRoutingFixture):
     def test_original_generation_apis_preserve_shapes_for_all_four_profiles(self):
         for profile in PROFILES:
             self.configure(profiles=(profile,))

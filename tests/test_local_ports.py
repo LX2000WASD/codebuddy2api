@@ -236,7 +236,7 @@ class TtfbFailoverTests(GatewayFixture, unittest.TestCase):
 class StreamToolsTests(GatewayFixture, unittest.TestCase):
     """stream_tools streams tool-bearing requests without the aggregate retry."""
 
-    def test_malformed_tool_calls_pass_through(self):
+    def test_partial_tool_stream_ends_with_error_without_replay(self):
         broken = {"tool_calls": [{"index": 0, "id": "broken-call", "function": {
             "name": "synthetic_tool", "arguments": "{"}}]}
 
@@ -260,7 +260,9 @@ class StreamToolsTests(GatewayFixture, unittest.TestCase):
             response = self.fx.client.post("/v1/chat/completions", json=payload)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(len(attempts), 1)           # 无聚合重试
-        self.assertIn("broken-call", response.text)  # 损坏调用逐字节到达客户端
+        self.assertIn("broken-call", response.text)
+        self.assertIn("invalid_tool_calls", response.text)
+        self.assertNotIn("data: [DONE]", response.text)
 
 
 class ProjectionOffTests(GatewayFixture, unittest.TestCase):

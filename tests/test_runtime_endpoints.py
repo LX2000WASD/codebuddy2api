@@ -245,16 +245,33 @@ class EndpointTests(unittest.TestCase):
                 converter.CONFIG["tool_call_max_retry"] = 3
 
     def test_credential_selection_runs_off_the_event_loop(self):
-        """Offload blocking Responses projection and credential routing."""
-        import inspect
-        import re
-        src = inspect.getsource(converter)
-        direct = re.findall(r"^\s+(?:body|chat_body), cred, headers, url = _route_chat\(", src, re.M)
-        pooled = re.findall(r"await run_in_threadpool\(_route_chat", src)
-        self.assertEqual(direct, [])
-        # All initial and failover routing must run outside the event-loop thread.
-        self.assertGreaterEqual(len(pooled), 3)
-        self.assertRegex(src, r"await run_in_threadpool\(\s*project_responses_chat_body")
+        """Exercise initial selection, failover and Responses projection on real endpoint paths."""
+        project = converter.project_responses_chat_body
+
+        def project_in_worker(*args, **kwargs):
+            self.assertRaises(RuntimeError, asyncio.get_running_loop)
+            return project(*args, **kwargs)
+
+        def select_in_worker(*args, **kwargs):
+            self.assertRaises(RuntimeError, asyncio.get_running_loop)
+            return object(), {}  # Distinct credentials allow a second attempt after the quota error.
+
+        self.credentials.side_effect = select_in_worker
+        self.respond = lambda request: (httpx.Response(429, json={"error": {"message": "synthetic quota"}})
+                                        if len(self.requests) == 1 else httpx.Response(200, content=sse()))
+        with patch.dict(converter.CONFIG, failover_max=1), \
+             patch.object(converter, "project_responses_chat_body", side_effect=project_in_worker) as projection:
+            for route, stream in product(ROUTES, (False, True)):
+                with self.subTest(route=route, stream=stream):
+                    self.requests.clear()
+                    self.credentials.reset_mock()
+                    projection.reset_mock()
+                    response = self.client.post(route, json=payload_for(route, 0, stream))
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(len(self.requests), 2)
+                    self.assertEqual(self.credentials.call_count, 2)
+                    if route == "/v1/responses":
+                        projection.assert_called()
 
     def test_tool_metadata_reaches_all_protocols_byte_for_byte(self):
         """Tool schemas are never rewritten: no description is dropped and no term is split."""

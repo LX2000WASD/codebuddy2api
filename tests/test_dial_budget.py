@@ -45,26 +45,7 @@ def sse(event, finish="stop"):
             + "data: [DONE]\n\n").encode()
 
 
-class _DialBudgetFixture(unittest.TestCase):
-    """Borrow the region-routing fixture's builders without inheriting its test methods.
-
-    Inheriting RegionRoutingTests would collect its whole suite a second time under this
-    module (both pytest and a direct unittest run walk inherited test_ methods), so the
-    fixture is attached by explicit delegation instead. Only the setup and builder methods
-    are reused; every test in this file is its own.
-    """
-
-    setUp = fixtures.RegionRoutingTests.setUp
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    account_catalogs = fixtures.RegionRoutingTests.account_catalogs
-    payload = fixtures.RegionRoutingTests.payload
-    post_ok = fixtures.RegionRoutingTests.post_ok
-    post_rejected = fixtures.RegionRoutingTests.post_rejected
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
-
-
-class DialBudgetTests(_DialBudgetFixture):
+class DialBudgetTests(fixtures.RegionRoutingFixture):
     """Count real upstream dials for one client request under a given failover allowance."""
 
     def setUp(self):

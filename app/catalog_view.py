@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Pure request/response and model-catalog view helpers extracted from converter.py.
-
-These were the parts of converter.py that touch neither the mutable CONFIG global,
-the FastAPI app object, nor module-level caches, so they can live outside the
-5000-line gateway module without changing behaviour.
-
-Functions that read CONFIG (the catalog-resolution chain) or hold a process-global
-cache deliberately stayed behind: moving them would have meant threading CONFIG
-through every call site, which is an architecture change rather than a split.
-"""
+"""Stateless request, response and catalog helpers shared by gateway routes."""
 from __future__ import annotations
 
 import argparse
@@ -142,16 +133,6 @@ def _usable_models(models):
             and not model.get("disabled")]
 
 
-def _account_scope(account: dict, scope: str = "models") -> list[dict] | None:
-    """Merge root candidates into selector models while retaining selector metadata."""
-    picker = account.get("models")
-    if scope == "models" or picker is None:
-        return picker
-    seen = {item.get("id") for item in picker}
-    # Root entries supply missing names without replacing selector metadata.
-    return picker + [item for item in account.get("serves") or [] if item.get("id") not in seen]
-
-
 def _free_multiplier(credits) -> bool:
     """Check whether the account's catalog explicitly declares a zero credit rate."""
     return is_free_multiplier(credits)
@@ -264,10 +245,6 @@ def _declared_tool_names(body: dict) -> frozenset[str]:
 def _strip_zwsp(text: str) -> str:
     """响应侧剥离 U+200B：聊天输出里零宽字符没有语义，只会是提示词零宽的回声泄漏。"""
     return text.replace("\u200b", "") if "\u200b" in text else text
-
-
-def _chunk_bytes(chunk, charset: str = "utf-8"):
-    return chunk if isinstance(chunk, (bytes, memoryview)) else chunk.encode(charset)
 
 
 def _estimate_input_tokens(payload: dict) -> int:

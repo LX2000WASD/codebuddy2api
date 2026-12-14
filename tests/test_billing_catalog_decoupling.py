@@ -34,15 +34,8 @@ from tests import test_region_routing as fixtures
 BALANCE = {"credits": 42.5, "intl": False, "segments": [], "soonest_expiry": None}
 
 
-class BillingCatalogDecouplingTests(unittest.TestCase):
+class BillingCatalogDecouplingTests(fixtures.RegionRoutingFixture):
     """Drive _sync_credits directly and assert what the housekeeper would do with its result."""
-
-    add_account = fixtures.RegionRoutingTests.add_account
-    configure = fixtures.RegionRoutingTests.configure
-    handle_upstream = fixtures.RegionRoutingTests.handle_upstream
-    payload = fixtures.RegionRoutingTests.payload
-    post_ok = fixtures.RegionRoutingTests.post_ok
-    post_rejected = fixtures.RegionRoutingTests.post_rejected
 
     def entry(self):
         return self.entries["cn-cli"]
@@ -55,7 +48,7 @@ class BillingCatalogDecouplingTests(unittest.TestCase):
         return result, failed
 
     def setUp(self):
-        fixtures.RegionRoutingTests.setUp(self)
+        super().setUp()
         self.enterContext(patch.object(converter, "_log"))
 
     # -- (a) a billing failure must not skip the catalog --------------------

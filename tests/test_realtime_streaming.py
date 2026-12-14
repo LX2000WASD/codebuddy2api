@@ -27,6 +27,7 @@ from app.adapters.anthropic_adapter import AnthropicStreamConverter
 from app.adapters.responses_adapter import ResponsesStreamConverter
 from app.upstream_io import ChatSSEAccumulator, StreamOutputBudget, UpstreamResponseError
 from app.inference_resources import AccountCapacity, request_resources
+from app.response_lifecycle import close_stream
 
 
 def _line(delta, finish=None, usage=None):
@@ -303,14 +304,14 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(b"error", wire)
 
     async def test_compatible_budget_snapshot_applies_to_repair_attempts(self):
-        policy = converter._StreamRequestPolicy("compatible", True, 3)
+        policy = converter._StreamRequestPolicy("compatible", True, 4)
         first = [
-            _line({"tool_calls": [{"index": 0, "id": "call_bad", "type": "function",
-                                   "function": {"name": "wrong", "arguments": "{}"}}]},
+            _line({"tool_calls": [{"index": 0, "id": "i", "type": "function",
+                                   "function": {"name": "w", "arguments": "{}"}}]},
                   "tool_calls"),
             "data: [DONE]\n\n",
         ]
-        second = [_line({"content": "long output"}), _line({}, "stop"), "data: [DONE]\n\n"]
+        second = iter([_line({"content": "1234"}), _line({"content": "5"}), _line({}, "stop"), "data: [DONE]\n\n"])
         responses = iter((_FixedResponse(first), _FixedResponse(second)))
         state = {"attempts": 0, "closed": 0}
 
@@ -328,10 +329,14 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(converter.CONFIG, {"max_collect_bytes": 999, "tool_call_max_retry": 1}), \
              patch.object(converter, "_backend_stream", backend), \
              patch.object(converter, "_log"), patch.object(converter, "_note_cred_model_ok"):
-            with self.assertRaises(UpstreamResponseError):
+            with self.assertRaises(UpstreamResponseError) as caught:
                 _ = [chunk async for chunk in converter._chat_sse_lines(
                     "https://synthetic.invalid", {}, body, "auto", 0, "diag", policy=policy)]
         self.assertEqual(state, {"attempts": 2, "closed": 2})
+        self.assertEqual(caught.exception.status, 502)
+        self.assertEqual(json.loads(caught.exception.raw)["error"]["code"], "response_too_large")
+        # The repair accepted four bytes of its own before the fifth exceeded the frozen limit.
+        self.assertEqual(next(second, None), _line({}, "stop"))
 
     async def test_realtime_native_http_error_keeps_real_preflight_status_at_asgi(self):
         @asynccontextmanager
@@ -526,7 +531,7 @@ class RealtimeTransportTests(unittest.IsolatedAsyncioTestCase):
                 {"model": "auto"}, body, "auto", "diag", 0, make,
                 body, first_lease, {}, "https://synthetic.invalid")
             self.assertTrue(first)
-            await converter._close_stream(stream)
+            await close_stream(stream)
         converter.release_credential(second_lease)
         self.assertEqual(state["attempts"], 2)
         self.assertEqual(state["closed"], 2)
@@ -1103,7 +1108,7 @@ class RealtimeAdapterTests(unittest.TestCase):
                         tracker.feed_line(_line({"tool_calls": [{
                             "index": 0, "id": "other", "function": {"name": "synthetic_tool"}}]}))
 
-    def test_tool_identity_fragments_preserve_repeated_prefixes(self):
+    def test_fragmented_names_and_exact_id_references_are_not_conflated(self):
         for cls in (ResponsesStreamConverter, AnthropicStreamConverter):
             for field, values in (("name", ("test", "aaaa", "tool_tool", "lookup")),
                                   ("id", ("call_abc", "call_call", "aaaa"))):
@@ -1122,6 +1127,10 @@ class RealtimeAdapterTests(unittest.TestCase):
                                 last["function"][field] = value[split:]
                             else:
                                 first[field], last[field] = value[:split], value[split:]
+                                # A repeated ID confirms the existing identity; only names
+                                # have declarations that can identify doubled syllables.
+                                if value[:split] == value[split:]:
+                                    identifier = value[:split]
                             raw = ""
                             for tool in (first, last):
                                 row = _line({"tool_calls": [tool]})

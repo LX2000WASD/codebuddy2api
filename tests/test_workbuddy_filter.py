@@ -1,6 +1,5 @@
 """Test WorkBuddy adaptation, filter detection and retry boundaries using MockTransport."""
 import asyncio
-import copy
 import gzip
 import json
 import sys
@@ -155,19 +154,15 @@ class EndpointFilterTests(unittest.TestCase):
                     with self.subTest(route=route, stream=stream, no_compact=no_compact):
                         self.reset()
                         converter.CONFIG["no_compact"] = no_compact
-                        original = payload(route, stream=stream)
-                        before = copy.deepcopy(original)
-                        response = self.client.post(route, json=original)
+                        response = self.post(route, stream=stream)
                         self.assertEqual(response.status_code, 200, response.text)
                         self.assert_one_request()
                         sent = self.requests[0].content.decode()
                         self.assertNotIn(IDENTITY.lower(), sent.lower())
                         self.assertNotIn(BRANCH, sent)
-                        self.assertEqual(original, before)
-                        if no_compact:
-                            self.assertIn("You are CodeBuddy, Tencent's official CLI", sent)
-                            self.assertIn("Main branch (you will usually use this for PR): main", sent)
-                            self.assertIn("## Planning", sent)
+                        self.assertIn("You are CodeBuddy, Tencent's official CLI", sent)
+                        self.assertIn("Main branch (you will usually use this for PR): main", sent)
+                        self.assertIn("## Planning", sent)
 
     def test_disabled_desensitization_leaves_template_text_for_chat_and_messages(self):
         converter.CONFIG["desensitize"] = False
@@ -224,7 +219,6 @@ class EndpointFilterTests(unittest.TestCase):
                             # Tool definitions are passed through verbatim: no rewriting, no
                             # invisible separators, no removed descriptions.
                             self.assertEqual(sent["description"], description)
-                            self.assertNotIn("\u200b", sent["description"])
                             self.assertEqual(sent["parameters"]["title"], "Inspection inputs")
                         self.credentials.assert_called_once()
                         self.credential_status.assert_not_called()
@@ -273,10 +267,9 @@ class EndpointFilterTests(unittest.TestCase):
                         # Identical prompt, one extra attempt: refusals can be intermittent.
                         self.assertEqual(len(self.requests), 2)
                         self.assertEqual(self.requests[0].content, self.requests[1].content)
-                        self.failures.assert_called_once_with("content_filter")
                     else:
                         self.assert_one_request()
-                        self.failures.assert_called_once_with("content_filter")
+                    self.failures.assert_called_once_with("content_filter")
 
     def test_second_http_failure_is_not_hidden_by_first_refusal(self):
         for route in ROUTES:

@@ -56,7 +56,7 @@ def allow_failover(times: int):
         yield
 
 
-class StreamFailoverTests(fixtures.RegionRoutingTests):
+class StreamFailoverTests(fixtures.RegionRoutingFixture):
     """Use four synthetic credential profiles and inject failures into a selected account."""
 
     def setUp(self):
@@ -132,6 +132,25 @@ class StreamFailoverTests(fixtures.RegionRoutingTests):
         self.assertEqual(len(sent), 2, "应当恰好重放一次")
         self.assertEqual(len(set(self.uids(sent))), 2, "重放必须换凭证")
         self.assertEqual(len(self.failover_lines()), 1, self.failover_lines())
+
+    def test_retry_advances_from_the_selected_route_after_a_preflight_skip(self):
+        routes = [{"upstream_id": name} for name in ("shared-model", "cli-exclusive", "work-exclusive")]
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.stream = stream
+                self.configure(profiles=("cn-cli", "cn-work"), guard=False)
+                # The public model's first route has no eligible account. A 429 on
+                # the second must advance to the third, not repeat the second.
+                self.account_catalogs({"cn-cli": [fixtures.model("cli-exclusive")],
+                                       "cn-work": [fixtures.model("work-exclusive")]})
+                self.poison_with_status(429)
+                self.poison_once = True
+                with patch.dict(converter.CONFIG, model_route_groups={"shared-model": routes},
+                                failover_max=1):
+                    response, sent = self.stream_post()
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual([fixtures.request_json(request)["model"] for request in sent],
+                                 ["cli-exclusive", "work-exclusive"])
 
     def test_replay_log_separates_the_maybe_billed_class(self):
         """Flag possible billing for replayed gateway failures but not admission rejections."""

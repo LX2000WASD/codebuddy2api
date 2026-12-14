@@ -32,14 +32,14 @@ class NormalizationTests(unittest.TestCase):
                                               {"type": "text", "text": "after"}]
             body = {"messages": messages}
             original = deepcopy(body)
+            expected = [{"type": "text", "text": text} for text in ("first", "\n\n", "second", "\n\n", "third")]
+            expected[2 * position:2 * position + 1] = original["messages"][position]["content"]
             for profile in ("intl-cli", "intl-work"):
                 result, runs, removed = merge_intl_user_images(body, profile)
                 self.assertEqual((runs, removed), (1, 2))
-                self.assertEqual(images(result), images(original))
-                self.assertEqual(len(result["messages"]), 1)
+                self.assertEqual(result["messages"], [user(expected)])
                 self.assertEqual(body, original)
                 blocks = result["messages"][0]["content"]
-                self.assertEqual(sum(part.get("text") == "\n\n" for part in blocks), 2)
                 next(part for part in blocks if part["type"] == "image_url")["image_url"]["detail"] = "high"
                 self.assertEqual(body, original)
         body = {"messages": [user([deepcopy(IMAGE)]), user([deepcopy(IMAGE)])]}
@@ -88,12 +88,9 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
                         body = image_payload(self.fx, protocol, stream=stream)
                         key = "input" if protocol == "responses" else "messages"
                         body[key].append(user("question"))
-                        original = deepcopy(body)
-                        self.fx.post_ok(protocol, body, {profile})
-                        sent = fixtures.request_json(self.fx.requests[-1])
+                        _, sent = self.fx.post_ok(protocol, body, {profile})
                         self.assertEqual(sum(m["role"] == "user" for m in sent["messages"]), 1 if profile.startswith("intl") else 2)
                         self.assertEqual(len(images(sent)), 1)
-                        self.assertEqual(body, original)
                         self.assertEqual(self.fx.pool._capacity._counts, {})
 
     def test_guard_off_does_not_disable_image_normalization(self):
@@ -101,8 +98,8 @@ class EndpointTests(fixtures.GatewayFixture, unittest.TestCase):
         body = image_payload(self.fx, "chat/completions")
         body["messages"].append(user("question"))
         with patch.dict(gateway.CONFIG, model_capability_guard=False):
-            self.fx.post_ok("chat/completions", body, {"intl-work"})
-        self.assertEqual(sum(m["role"] == "user" for m in fixtures.request_json(self.fx.requests[-1])["messages"]), 1)
+            _, sent = self.fx.post_ok("chat/completions", body, {"intl-work"})
+        self.assertEqual(sum(m["role"] == "user" for m in sent["messages"]), 1)
 
     def test_unmergeable_runs_release_capacity_without_calling_upstream(self):
         self.fx.configure(profiles=("intl-work",))

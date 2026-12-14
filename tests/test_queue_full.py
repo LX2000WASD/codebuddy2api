@@ -160,7 +160,7 @@ class QueueFullPoolTests(unittest.TestCase):
         self.assertIsNotNone(pool.model_cooldown_until(MODEL))
 
 
-class QueueFullClientTests(fixtures.RegionRoutingTests):
+class QueueFullClientTests(fixtures.RegionRoutingFixture):
     """端到端：客户端拿 503 + Retry-After: 5，并且仍会换号。
 
     复用夹具的上游桩（保留 host / 身份头 / allowed_profiles 断言），只把生成请求的

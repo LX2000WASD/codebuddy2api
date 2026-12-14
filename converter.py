@@ -34,7 +34,7 @@ from typing import Any, Optional
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.exception_handlers import http_exception_handler as _default_http_exception_handler
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 import uvicorn as uvicorn  # Keep the existing embedding/test hook.
 
@@ -76,38 +76,33 @@ from app import buddy, daily_chat, growth_chains, growth_tasks, checkin as check
 from app.credential_cooldowns import CredentialCooldowns, AccountPauses
 from app.credit_floor import CostLedger, catalog_paid, floor_admit
 from app.model_blocks import ModelBlocks
-from app.rate_grammar import is_free_multiplier, multiplier_value
-# Pure request/response and catalog-view helpers now live in app/catalog_view.py.
-# They are re-exported here because the module's own call sites (and several tests)
-# address them as converter.<name>; the definitions themselves are no longer in
-# this file.
+from app.rate_grammar import multiplier_value as _multiplier_value
 from app.catalog_view import (
-    _REQUEST_POLICY_KEY, _RESET_DATE_TIME_JOIN_RE, _RESET_DATETIME_RE,
-    _RESET_DEFAULT_UTC_OFFSET, _RESET_MAX_AHEAD_SECONDS, _RESET_MIN_AHEAD_SECONDS,
-    _bearer_token, _bind_request_session,
-    _block_model, _boolean_arg, _chat_completion, _chunk_bytes, _client_wants_stream,
+    _REQUEST_POLICY_KEY, _bearer_token, _bind_request_session,
+    _block_model, _boolean_arg, _chat_completion, _client_wants_stream,
     _completion_to_merged, _credential_account, _declared_tool_names, _estimate_input_tokens,
     _free_multiplier, _in_region, _last_user_text, _msg_text, _nonnegative_int,
     _nonnegative_number, _normalize_tool_choice, _origins_arg, _parse_reset_time,
     _reasoning_requested, _request_id, _strip_zwsp, _upstream_chat_body,
-    auth_dirs)
+    _truncate, _usable_models, auth_dirs)
 from app.usage_snapshots import UsageSnapshots
-from app.client_hangup import ClientHungUp, await_or_hangup
+from app.response_lifecycle import (ClientHungUp, DeferredStreamResponse, await_or_hangup,
+                                    close_stream, prefetch_stream)
 from app.observability import (observe_recovery, observe_route, observe_stream_mode,
                                observe_responses_projection, observe_usage, observe_attempt,
                                observe_failure, observe_failure_seq, observe_discard,
                                observe_nested)
 from app.credential_io import (CredentialFileError, read_import_file, atomic_write_credential,
                                credential_file_lock)
-from app.upstream_io import (ChatSSEAccumulator, LEGACY_MAX_ATTEMPTS, StreamOutputBudget,
-                             UpstreamHTTPError, UpstreamResponseError, UpstreamTimeout,
-                             open_backend_stream, parse_retry_after, read_bounded_error)
+from app.upstream_io import (ChatSSEAccumulator, EmptyResponseError, LEGACY_MAX_ATTEMPTS,
+                             StreamOutputBudget, UpstreamHTTPError, UpstreamProtocolError,
+                             UpstreamResponseError, UpstreamTimeout, open_backend_stream,
+                             parse_retry_after, read_bounded_error)
 from app.inference_resources import (AccountCapacity, InferenceResourcesMiddleware, inference_lifespan,
                                      request_resources, release_credential)
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
 from app.reasoning import resolve_reasoning_effort, thinking_mode
 from app import model_capabilities
-from app import dsml
 from app.message_normalization import merge_intl_user_images
 from app.adapters.chat_input import normalize_chat_messages
 from app.tool_pairing import sanitize_tool_pairing
@@ -1325,7 +1320,6 @@ class CredentialPool:
             now = time.time()
             changed = entry["fail_until"] > now
             entry["fail_until"] = 0.0
-            entry["fail_until"] = 0.0
             entry["last_error"] = None
             entry["last_failure_at"] = None
             entry["last_error_body"] = None
@@ -2341,7 +2335,6 @@ class CredentialPool:
         for entry in entries:
             if now < entry.get("fail_until", 0.0) or not model_policy.credential_enabled(CONFIG, entry):
                 continue
-            cm = entry["cm"]
             cm = entry["cm"]
             failure = None
             refresh_reject = None
@@ -3619,7 +3612,7 @@ BUILTIN_MODEL_ROUTE_GROUPS = {
 # Supported optional upstream request fields.
 PASSTHROUGH_BODY_KEYS = {
     "model", "messages", "tools", "tool_choice", "temperature",
-    "max_tokens", "max_completion_tokens", "top_p", "stream",
+    "top_p", "stream",
     "stream_options", "stop", "presence_penalty", "frequency_penalty",
     "n", "response_format", "seed", "user", "reasoning_effort", "prompt_cache_key",
     "verbosity", "reasoning_summary", "parallel_tool_calls",
@@ -3757,11 +3750,6 @@ def _log_text_body(label: str, text: str):
         _log(f"{label}\n{sanitize_log_text(text, CONFIG.get('log_body_limit', 65536))}")
 
 
-
-
-def _truncate(s: str, n: int = 80) -> str:
-    s = str(s).replace("\n", " ").strip()
-    return s[:n] + ("…" if len(s) > n else "")
 
 
 def _check_auth(request: Request):
@@ -4636,11 +4624,6 @@ def _account_scope(account, scope="models"):
     return items if book is None else book.overlay(account.get("profile"), items, _free_multiplier)
 
 
-def _usable_models(models):
-    return [model for model in models or [] if model.get("id") and model.get("supportsToolCall")
-            and not model.get("disabled")]
-
-
 def _shared_catalog_sources(scope="models"):
     """Return the international catalogs one account may inherit models from.
 
@@ -4729,12 +4712,6 @@ def _models_for_profile(profile: str, configured=None, *, scope: str = "models",
 def _upstream_model(model: str | None, profile: str) -> str | None:
     return "default-model" if model == "auto" and profile_region(profile) == "intl" else model
 
-
-
-# Kept as a module-level alias: app/model_policy.py, app/gateway_management.py and
-# app/model_capabilities.py reach this through the gateway object, and renaming it
-# would break those callers for no gain. The parser itself now lives in one place.
-_multiplier_value = multiplier_value
 
 
 def _model_free(models, model: str | None, profile: str) -> bool:
@@ -5471,6 +5448,9 @@ async def chat_completions(request: Request,
     # Forward only supported request fields.
     client_wants_stream = _client_wants_stream(payload)
     body = {k: payload[k] for k in PASSTHROUGH_BODY_KEYS if k in payload}
+    max_tokens = model_capabilities.chat_output_limit(payload)
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
     # Gateway-executed web tools: hosted web_search tool types plus web_search_options.
     server_spec: dict = {}
     if isinstance(body.get("tools"), list) and body["tools"]:
@@ -5501,8 +5481,7 @@ async def chat_completions(request: Request,
          + (f" | tools={tool_names}" if tool_names else "")
          + (f" | last_user={_truncate(last_user, 60)!r}" if last_user else ""))
     # Credential selection and refresh perform blocking file and network I/O.
-    prepared = body        # Keep canonical input for failover policy checks.
-    body, attempt = await run_in_threadpool(_route_chat_with_routes, payload, body, rid)
+    prepared, attempt = await run_in_threadpool(_route_chat_with_routes, payload, body, rid)
     body, cred, headers, url = attempt
     _log_json(f"[{rid}] REQUEST BODY (发往后端，预览)", body)
     t0 = time.time()
@@ -5582,44 +5561,45 @@ def _tool_choice_satisfied(tool_calls, body):
 
 
 
-def _tool_calls_healthy(tool_calls, body: dict | None = None, *, require_declarations=False) -> bool:
-    """Validate unique calls, declared names and JSON-object arguments."""
+def _tool_validation_error(tool_calls, body: dict | None, *, require_declarations=False):
+    """Return the audit reason without retaining invalid names, IDs or argument text."""
     calls = tool_calls or []
-    names = set(_declared_tool_names(body)) if body is not None else None
+    names = _declared_tool_names(body) if body is not None else None
     seen_ids = set()
-    for tc in calls:
-        if not isinstance(tc, dict):
-            return False
-        call_id = tc.get("id")
-        if (not isinstance(call_id, str) or not call_id.strip()
-                or (require_declarations and call_id in seen_ids)
-                or (require_declarations and tc.get("type") != "function")):
-            return False
-        if not require_declarations:
-            seen_ids.add(call_id)
+    for call in calls:
+        if not isinstance(call, dict):
+            return "invalid_tool_identity"
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            return "invalid_tool_identity"
+        if require_declarations and (call_id in seen_ids or call.get("type") != "function"):
+            return "invalid_tool_identity"
         seen_ids.add(call_id)
-        fn = tc.get("function") or {}
-        if not isinstance(fn, dict):
-            return False
-        name = fn.get("name") or ""
-        arguments = fn.get("arguments") or ""
-        if not isinstance(name, str) or not name.strip() or not isinstance(arguments, str) or not arguments.strip():
-            return False
-        if names is not None and ((require_declarations or names) and name not in names):
-            return False
+        function = call.get("function")
+        name = function.get("name") if isinstance(function, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            return "invalid_tool_identity"
+        if names is not None and (require_declarations or names) and name not in names:
+            return "invalid_tool_identity"
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            return "invalid_tool_arguments"
         try:
             decoded = json.loads(arguments)
-        except (TypeError, ValueError, UnicodeError, RecursionError):
-            return False
+        except (ValueError, RecursionError):
+            return "invalid_tool_arguments"
         if not isinstance(decoded, dict):
-            return False
-    if (require_declarations and body is not None
-            and body.get("parallel_tool_calls") is False and len(calls) > 1):
-        return False
-    return True
+            return "invalid_tool_arguments"
+    if require_declarations and body is not None and body.get("parallel_tool_calls") is False and len(calls) > 1:
+        return "invalid_sse"
+    return None
 
 
-def _validate_realtime_tools(tool_calls, body: dict, finish_reason=None, *, filtered=False):
+def _tool_calls_healthy(tool_calls, body: dict | None = None, *, require_declarations=False) -> bool:
+    return _tool_validation_error(tool_calls, body, require_declarations=require_declarations) is None
+
+
+def _validate_realtime_tools(tool_calls, body: dict, finish_reason=None, *, filtered=False, compatible=False):
     """Validate terminal state without regenerating or replaying the request.
 
     Explicit refusal/filter and length results are incomplete upstream outcomes,
@@ -5627,19 +5607,19 @@ def _validate_realtime_tools(tool_calls, body: dict, finish_reason=None, *, filt
     structurally healthy, but a required/named choice need not be satisfied when
     the upstream legitimately stopped before producing a call.
     """
-    if not _tool_calls_healthy(tool_calls, body, require_declarations=True):
-        healthy = False
-    elif finish_reason is None:
-        # Realtime success terminals require an explicit upstream completion
-        # marker; [DONE] alone remains compatible only on the legacy path.
-        healthy = False
-    elif filtered or finish_reason in ("length", "content_filter", "content-filter", "refusal"):
-        healthy = True
-    else:
-        healthy = (_tool_choice_satisfied(tool_calls, body)
-                   and (finish_reason == "tool_calls" if tool_calls else finish_reason != "tool_calls"))
-    if healthy:
+    error = _tool_validation_error(tool_calls, body, require_declarations=not compatible)
+    if not error and not compatible and finish_reason is None:
+        error = "invalid_sse"
+    incomplete = filtered or finish_reason in ("length", "content_filter", "content-filter", "refusal")
+    if not error and not incomplete:
+        if finish_reason == "tool_calls" and not tool_calls:
+            error = "invalid_tool_identity"
+        elif ((not compatible and tool_calls and finish_reason != "tool_calls")
+              or not _tool_choice_satisfied(tool_calls, body)):
+            error = "invalid_sse"
+    if not error:
         return
+    observe_attempt("upstream_sse", code=error)
     raw = {"error": {"message": "Invalid upstream tool_calls", "type": "upstream_error",
                      "code": "invalid_tool_calls"}}
     raise UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
@@ -5867,8 +5847,8 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
         if context is None:
             return dict(headers)
         attempt = context.start_attempt()
-        outgoing = context.attempt_headers(headers, attempt, profile=profile_for_headers(headers))
         profile = profile_for_headers(headers)
+        outgoing = context.attempt_headers(headers, attempt, profile=profile)
         observe_attempt("upstream_attempt", profile=profile, upstream_model=body.get("model"),
                         credential=account_key(profile, headers.get("X-User-Id"), headers.get("X-Enterprise-Id")),
                         conversation_id=outgoing.get("X-Conversation-ID"),
@@ -5908,7 +5888,7 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
         # failure rate and a flapping credential stayed in rotation too long.
         _note_cred_transport_failure(cred)
         observe_attempt("write_timeout_retry" if timeout_on_write else "connect_retry",
-                        error_code=type(error).__name__,
+                        code="before_headers", error_code=type(error).__name__,
                         duration_ms=(time.monotonic() - started) * 1000)
         # Report the real dial numbers: a hardcoded "1/1" told an operator the request was
         # on its last chance when the budget actually allowed more, and hid the ones it did not.
@@ -5950,10 +5930,10 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
                 if response.status_code == 200:
                     dial_budget.refund(dial_attempts["count"])
             yield response
-    except (httpx.HTTPError, UpstreamResponseError) as error:
-        if not opened:
-            observe_attempt("transport", error_code=type(error).__name__,
-                            duration_ms=(time.monotonic() - started) * 1000)
+    except httpx.TransportError as error:
+        if not isinstance(error, UpstreamProtocolError):
+            observe_attempt("transport", code="read_interrupted" if opened else "before_headers",
+                            error_code=type(error).__name__, duration_ms=(time.monotonic() - started) * 1000)
         raise
 
 
@@ -6002,7 +5982,11 @@ async def _checked_chat_stream(url, headers, body, *, rid, model_name, cred,
             if response.status_code == 200:
                 _note_cred_model_ok(cred, body.get("model"))
                 _note_cred_transport_ok(cred)   # Fusion: 传输层连败清零
-                yield response
+                try:
+                    yield response
+                except (UpstreamProtocolError, EmptyResponseError, httpx.DecodingError) as error:
+                    observe_attempt("upstream_sse", code=getattr(error, "code", "invalid_sse"))
+                    raise
                 return
             raw = await read_bounded_error(response)
             if should_channel_fallback(fallback_url, response.status_code, raw):
@@ -6071,7 +6055,7 @@ def _upstream_failure(error, model_name, t0, rid):
         category = f"HTTP {status}"
     else:
         status, raw = 502, _network_error_text(error).encode("utf-8")
-        category = "网络错误"
+        category = "上游响应格式错误" if isinstance(error, (UpstreamProtocolError, httpx.DecodingError)) else "网络错误"
     if isinstance(error, UpstreamResponseError) and is_filter_error(raw):
         _note_content_filter(rid, model_name, final=True)
         return status, raw
@@ -6125,14 +6109,20 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
 
     collection_limit = (CONFIG.get("max_collect_bytes", 0) if max_collect_bytes is None
                         else max_collect_bytes)
+    declared_names = _declared_tool_names(body)
     while True:
-        accumulator = ChatSSEAccumulator(max_collect_bytes=collection_limit)
+        accumulator = ChatSSEAccumulator(max_collect_bytes=collection_limit, declared_names=declared_names)
         rejection = None
         async with _checked_chat_stream(url, headers, body, rid=rid, model_name=model_name,
                                         cred=cred, on_channel_body=update_channel_body) as response:
             try:
                 result = await _collect_stream(response, accumulator=accumulator)
-            except UpstreamResponseError as error:
+            except (httpx.HTTPError, UpstreamResponseError) as error:
+                if accumulator.usage:
+                    observe_usage(accumulator.usage)
+                    _note_cred_cost(cred, body.get("model"), accumulator.usage)
+                if not isinstance(error, UpstreamResponseError):
+                    raise
                 if (not accumulator.done or not accumulator.filter_detector.detected
                         or accumulator.saw_output):
                     raise
@@ -6169,7 +6159,13 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
             elif seen:
                 observe_attempt("dsml_rejected", blocks=seen, known=len(allowed))
                 _log(f"[{rid}] ⚠ 识别到 {seen} 个原生标记块但未还原 (known={len(allowed)})")
-        if _tool_calls_healthy(calls, body) and (detector.detected or _tool_choice_satisfied(calls, body)):
+        validation_error = _tool_validation_error(calls, body)
+        if not validation_error and not detector.detected:
+            if not calls and result["choices"][0].get("finish_reason") == "tool_calls":
+                validation_error = "invalid_tool_identity"
+            elif not _tool_choice_satisfied(calls, body):
+                validation_error = "invalid_sse"
+        if not validation_error:
             usage = result.get("usage") or {}
             observe_usage(usage)
             _note_cred_cost(cred, body.get("model"), usage)   # Fusion: EMA 扣费台账
@@ -6181,13 +6177,15 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
                 # Account for the final failed generation before returning an error.
                 exhausted = result.get("usage") or {}
                 observe_attempt("tool_args_exhausted", attempt=tool_attempt, max_attempts=budget,
-                                total_tokens=exhausted.get("total_tokens"))
+                                code=validation_error, total_tokens=exhausted.get("total_tokens"))
+            else:
+                observe_attempt("upstream_sse", code=validation_error)
             raise UpstreamResponseError(502, b"Invalid upstream tool_calls after retries")
         tool_attempt += 1
         # Discarded generations still consume credits and belong in the audit trail.
         discarded = result.get("usage") or {}
         observe_attempt("tool_args_retry", attempt=tool_attempt, max_attempts=budget,
-                        total_tokens=discarded.get("total_tokens"))
+                        code=validation_error, total_tokens=discarded.get("total_tokens"))
         _log(f"[{rid}] tool_calls 损坏，重试 {tool_attempt}/{budget} | {model_name}")
 
 
@@ -6248,49 +6246,70 @@ async def _chat_sse_lines(url, headers, body, model_name, t0, rid, cred=None, *,
         return
     if tracker is None:
         tracker = ChatSSEAccumulator(
-            collect=False, retain_tools=policy.realtime,
-            budget=StreamOutputBudget(policy.max_collect_bytes))
+            collect=False, retain_tools=True, declared_names=_declared_tool_names(body),
+            max_collect_bytes=policy.max_collect_bytes)
     if state is not None:
         state["tracker"] = tracker
 
     def completed():
         merged = tracker.result(allow_empty_filter=policy.realtime)
-        if policy.realtime:
-            _validate_realtime_tools(
-                merged.get("tool_calls"), body, merged.get("finish_reason"),
-                filtered=tracker.filter_detector.detected)
+        _validate_realtime_tools(
+            merged.get("tool_calls"), body, merged.get("finish_reason"),
+            filtered=tracker.filter_detector.detected, compatible=not policy.realtime)
         if state is not None:
             state["merged"] = merged
         return merged
 
     preview = bytearray()
-    # Realtime output is never copied into the retired raw-text preview log.
     budget = 0 if policy.realtime else (
         CONFIG["log_body_limit"] if CONFIG.get("log_path") else 0)
     repairer = dsml.SSERepairer(dsml.tool_name_allowlist(body))
+    merged = None
+    skip_boundary = False
     try:
         async with _checked_chat_stream(url, headers, body, rid=rid, model_name=model_name,
                                         cred=cred) as response:
             async for line in response.aiter_lines():
-                broken = False
-                for out_line in repairer.feed(line):
-                    tracker.feed_line(out_line)
-                    if tracker.done or tracker.finish_reason:
-                        completed()  # Never expose a success marker before terminal validation.
+                try:
+                    repaired = repairer.feed(line)
+                except (IndexError, KeyError, TypeError, RecursionError):
+                    raise UpstreamProtocolError("Invalid upstream SSE fields") from None
+                for out_line in repaired:
+                    if not out_line and skip_boundary:
+                        continue
+                    wire = tracker.feed_line(out_line, stream=True)
+                    if tracker.done:
+                        break
+                    if tracker.finish_reason and merged is None:
+                        merged = completed()
+                    skip_boundary = wire is None
+                    if skip_boundary:
+                        continue
                     remaining = budget - len(preview)
                     if remaining > 0:
-                        preview.extend((out_line[:remaining] + "\n").encode("utf-8")[:remaining])
-                    yield out_line
-                    if tracker.done:
-                        yield ""
-                        broken = True
-                if broken:
+                        preview.extend((wire[:remaining] + "\n").encode("utf-8")[:remaining])
+                    yield wire
+                if tracker.done:
                     break
-        for out_line in repairer.flush():   # 上游未发 DONE 就断流时，残留字节同样交还
-            if not (tracker.done or tracker.finish_reason):
-                tracker.feed_line(out_line)
-            yield out_line
-        merged = completed()
+            if not tracker.done:
+                for out_line in repairer.flush():
+                    wire = tracker.feed_line(out_line, stream=True)
+                    if wire is not None:
+                        yield wire
+            if merged is None:
+                merged = completed()
+            else:
+                merged["usage"] = tracker.usage
+            terminal = tracker.stream_terminal()
+        if terminal is not None:
+            yield terminal
+            yield ""
+            if tracker.usage_trailer is not None:
+                yield tracker.usage_trailer
+                yield ""
+        if tracker.done:
+            yield "data: [DONE]"
+            yield ""
     finally:
         if tracker.usage:
             observe_usage(tracker.usage)
@@ -6308,6 +6327,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
                            model_name: str = "?", t0: float = 0.0, rid: str = "", cred=None):
     policy = body.pop(_REQUEST_POLICY_KEY, None) or _snapshot_stream_policy("chat", body)
     sent = False
+    uncoalesced = None
     # Realtime delivers every reasoning delta as it arrives; only compatible keeps the
     # historical single-block replay that hides the reasoning timeline from clients.
     if body.get("_server_tools"):
@@ -6318,6 +6338,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
     else:
         upstream = _chat_sse_lines(url, headers, body, model_name, t0, rid, cred, policy=policy)
         if not policy.realtime:
+            uncoalesced = upstream
             upstream = _coalesce_reasoning_sse(
                 upstream, max_bytes=policy.max_collect_bytes,
                 live=not bool(CONFIG.get("coalesce_reasoning", True)))
@@ -6332,14 +6353,16 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
             # Bytes are already downstream, so this cannot be replayed; it is still a
             # transport-level failure of this credential and must feed the demotion
             # counter, otherwise a credential that reliably dies mid-stream keeps
-            # being picked. (The pre-first-byte path counts it in _backend_stream.)
-            _note_cred_transport_failure(cred)
+            # being picked. Local validation errors are not transport failures.
+            if isinstance(error, httpx.TransportError) and not isinstance(error, UpstreamProtocolError):
+                _note_cred_transport_failure(cred)
             status, raw = _upstream_failure(error, model_name, t0, rid)
             yield _err_event(raw, status)
     finally:
         # The inner generator may be suspended at a yielded line when its
         # consumer reports an adapter error or a downstream disconnect.
-        await _close_stream(upstream)
+        await close_stream(upstream)
+        await close_stream(uncoalesced)
 
 
 
@@ -6448,19 +6471,6 @@ def _release_failover_reservation():
         budget.release()
 
 
-def _failover_budget_allows_next():
-    """Whether the request budget can still fund one more dial on a replacement account.
-
-    The failover limit counts reroutes; the budget counts dials. Checking both before
-    rerouting keeps them from disagreeing — without it a reroute would be attempted and then
-    refused by _backend_stream, turning a real upstream error into a confusing budget error.
-    """
-    budget = _attempt_budget.get()
-    if budget is None:
-        return True         # No budget installed: the failover limit alone decides.
-    return budget.remaining >= 1
-
-
 def _retry_same_credential(cm, retried, error):
     """Convert an unspendable failover reservation into one retry of the current credential.
 
@@ -6562,114 +6572,6 @@ def _failover_safe(error, raw=b"") -> bool:
     return isinstance(error, REPLAYABLE_TRANSPORT)
 
 
-class _StreamFailure(Exception):
-    """Carry the HTTP error and original exception from stream preflight."""
-
-    def __init__(self, status, raw, error=None):
-        self.status = status
-        self.raw = raw
-        self.error = error
-        self.headers = error.headers if isinstance(error, UpstreamHTTPError) else None
-        super().__init__(f"stream failed before first byte (HTTP {status})")
-
-
-# Bound teardown waits by cycles so repeated cancellation cannot cause a busy loop.
-TEARDOWN_GRACE_CYCLES = 100
-TEARDOWN_POLL_SECONDS = 0.01
-
-
-def _drain_teardown(future) -> None:
-    """Retrieve teardown exceptions without rethrowing them."""
-    if not future.cancelled():
-        future.exception()
-
-
-async def _teardown_finished(task) -> None:
-    """Wait briefly for isolated cleanup, then drain it in the background without delaying cancellation."""
-    for _ in range(TEARDOWN_GRACE_CYCLES):
-        if task.done():
-            _drain_teardown(task)
-            return
-        try:
-            await asyncio.wait([task], timeout=TEARDOWN_POLL_SECONDS)
-        except asyncio.CancelledError:
-            pass
-    if not task.done():
-        task.add_done_callback(_drain_teardown)
-
-
-async def _first_segment(agen):
-    """Read one stream segment in a shielded task so cancellation cannot interrupt its cleanup."""
-    task = asyncio.ensure_future(agen.__anext__())
-    try:
-        return await asyncio.shield(task)
-    except BaseException:
-        task.cancel()
-        await _teardown_finished(task)
-        raise
-
-
-async def _stream_segments(agen):
-    """Read cancellable segments while allowing the generator's cleanup to finish."""
-    while True:
-        try:
-            yield await _first_segment(agen)
-        except StopAsyncIteration:
-            return
-
-
-async def _preflight_stream(agen, model_name, t0, rid):
-    """Read the first segment before committing HTTP 200, preserving pre-response error status."""
-    try:
-        return await _first_segment(agen)
-    except StopAsyncIteration:
-        empty = UpstreamResponseError(502, b'{"error":{"message":"upstream returned an empty stream",'
-                                      b'"type":"upstream_error","code":"empty_response"}}')
-        status, raw = _upstream_failure(empty, model_name, t0, rid)
-        raise _StreamFailure(status, raw, empty) from None
-    except (httpx.HTTPError, UpstreamResponseError) as error:
-        status, raw = _upstream_failure(error, model_name, t0, rid)
-        raise _StreamFailure(status, raw, error) from None
-
-
-async def _close_stream(agen) -> None:
-    """Close the upstream generator in an isolated task that survives repeated cancellation."""
-    if agen is None:
-        return
-
-    async def close() -> None:
-        try:
-            await agen.aclose()
-        except Exception:
-            pass
-
-    await _teardown_finished(asyncio.ensure_future(close()))
-
-
-
-class _DeferredStreamResponse(StreamingResponse):
-    """Run stream preflight and failover inside ASGI disconnect monitoring before sending headers."""
-
-    def __init__(self, plan):
-        self._plan = plan        # Async callable returning the upstream iterator and first segment.
-        super().__init__(content=(), media_type="text/event-stream",
-                         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-    async def stream_response(self, send) -> None:
-        agen, first = await self._plan()
-        try:
-            await send({"type": "http.response.start", "status": self.status_code,
-                        "headers": self.raw_headers})
-            await send({"type": "http.response.body", "body": _chunk_bytes(first, self.charset),
-                        "more_body": True})
-            async for chunk in _stream_segments(agen):
-                await send({"type": "http.response.body", "body": _chunk_bytes(chunk, self.charset),
-                            "more_body": True})
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-        finally:
-            await _close_stream(agen)
-
-
 def _failover_limit() -> int:
     return int(CONFIG.get("failover_max") or 0)
 
@@ -6685,199 +6587,100 @@ def _next_route_body(canonical):
     return {**canonical, "model": candidates[index + 1], "_route_index": index + 1}
 
 
-def _route_retry_attempt(payload, canonical, rid):
-    """Try the next configured model route without carrying account exclusions across routes."""
-    candidate = _next_route_body(canonical)
-    while candidate is not None:
-        try:
-            model_policy.bind_route(CONFIG, candidate["model"], candidate["_route_index"])
-            return candidate, _route_chat(payload, candidate, rid)
-        except HTTPException:
-            candidate = _next_route_body(candidate)
-    return None, None
-
-
 def _route_chat_with_routes(payload, body, rid):
     """Select the first route with an eligible account, skipping preflight failures."""
-    candidate = body
-    last_error = None
-    while candidate is not None:
+    while True:
+        model_policy.bind_route(CONFIG, body.get("model"), body.get("_route_index"))
         try:
-            model_policy.bind_route(CONFIG, candidate.get("model"), candidate.get("_route_index"))
-            return candidate, _route_chat(payload, candidate, rid)
-        except HTTPException as error:
-            last_error = error
-            candidate = _next_route_body(candidate)
-    if last_error is not None:
-        raise last_error
-    raise HTTPException(status_code=503, detail={"error": {
-        "message": "所有模型路线均不可用", "type": "service_unavailable", "code": "routes_unavailable"}})
+            return body, _route_chat(payload, body, rid)
+        except HTTPException:
+            body = _next_route_body(body)
+            if body is None:
+                raise
 
 
 async def _stream_plan(payload, canonical, model_name, rid, t0, make, routed, cred, headers, url):
-    """Prefetch with bounded credential failover, using canonical input to preserve routing restrictions."""
-    tried = []
-    recovered = None
-    # The failover loop owns the request-wide dial budget: every credential it moves to spends
-    # from the same pool, so failover can no longer multiply the per-call connection retry.
-    with _request_attempt_budget():
-        return await _stream_plan_budgeted(payload, canonical, model_name, rid, t0, make,
-                                           routed, cred, headers, url)
+    """Only prefetch is replayable. After it returns, ASGI owns the open stream."""
+    def prefetch(body, lease, outgoing, target):
+        return prefetch_stream(make(body, lease, outgoing, target))
 
-
-async def _stream_plan_budgeted(payload, canonical, model_name, rid, t0, make, routed, cred, headers, url):
-    tried = []
-    recovered = None
-    retried = set()        # Credentials that already used their one no-alternative retry.
-    while True:
-        stream = make(routed, cred, headers, url)
-        try:
-            first = await _preflight_stream(stream, model_name, t0, rid)
-        except _StreamFailure as failure:
-            await _close_stream(stream)   # Release the failed upstream connection.
-            recovered = observe_failure_seq()   # Recover only this failure sequence.
-            if isinstance(failure.error, httpx.TransportError):
-                _note_cred_transport_failure(cred)   # Fusion: 传输层连败降权
-            limit = _failover_limit()
-            surface = HTTPException(status_code=failure.status, headers=failure.headers,
-                                    detail=_safe_err_raw(failure.raw, failure.status))
-            safe = _failover_safe(failure.error, failure.raw)
-            if safe:
-                next_body, attempt = await run_in_threadpool(_route_retry_attempt, payload, canonical, rid)
-                if attempt is not None:
-                    canonical = next_body
-                    routed, cred, headers, url = attempt
-                    _log(f"[{rid}] ↻ 切换模型路由 | {model_name} → {routed.get('model')}")
-                    continue
-            if limit <= 0 or len(tried) > limit or not safe:
-                release_credential(cred)
-                tried.append(cred)
-                raise surface from None
-                raise surface from None
-            tried.append(cred)
-            try:
-                attempt = await run_in_threadpool(_route_chat, payload, canonical, rid,
-                                                  tried={_cred_manager(item) for item in tried})
-            except HTTPException:
-                # No alternative account: hand the reservation back and retry this one, so a
-                # single-account pool keeps the connection retry it had before the budget.
-                if _retry_same_credential(_cred_manager(cred), retried, failure.error):
-                    tried.pop()             # The retry is the same account, not a new attempt.
-                    _log(f"[{rid}] ↻ 无备选账号，用剩余预算重试当前凭证 | {model_name}"
-                         f" | 上游 HTTP {failure.status}{_replay_cost_note(failure.error)}")
-                    continue
-                release_credential(cred)
-                raise surface from None      # Preserve the failure when no alternative exists.
-            if _cred_manager(attempt[1]) in {_cred_manager(item) for item in tried}:
-                release_credential(cred)
-                if _retry_same_credential(_cred_manager(cred), retried, failure.error):
-                    tried.pop()
-                    _log(f"[{rid}] ↻ 路由回到同一凭证，用剩余预算重试 | {model_name}"
-                         f" | 上游 HTTP {failure.status}{_replay_cost_note(failure.error)}")
-                    continue
-                raise surface from None
-            if not _failover_budget_allows_next():
-                # The configured reroute is still available but the dial budget cannot fund
-                # it. Surface the real failure the caller already holds instead of dialling
-                # into a budget that would refuse the attempt.
-                release_credential(cred)
-                raise surface from None
-            release_credential(cred)         # Only now is the previous lease really done.
-            routed, cred, headers, url = attempt
-            _release_failover_reservation()
-            _log(f"[{rid}] ↻ 换凭证重放 {len(tried)}/{limit} | {model_name} | 上游 HTTP "
-                 f"{failure.status} → {profile_for_headers(headers)}"
-                 f"{_replay_cost_note(failure.error)}")
-            continue                       # Prefetch from the replacement credential.
-        except BaseException:
-            # Release the current upstream before propagating cancellation or unexpected errors.
-            await _close_stream(stream)
-            raise
-        if tried:
-            # Preserve newer failures such as content filtering on the replacement account.
-            observe_recovery(recovered)
-        return stream, first
+    return await _routed_fetch(payload, canonical, model_name, rid, t0, prefetch,
+                               routed, cred, headers, url)
 
 
 def _routed_stream(payload, canonical, model_name, rid, t0, make, routed, cred, headers, url):
-    """Defer stream preflight and failover until ASGI disconnect monitoring is active."""
-    return _DeferredStreamResponse(
+    return DeferredStreamResponse(
         lambda: _stream_plan(payload, canonical, model_name, rid, t0, make,
                              routed, cred, headers, url))
 
 
 async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, cred, headers, url):
-    """Apply bounded non-streaming failover while preserving canonical routing restrictions."""
-    # One budget for the whole failover sequence; a replacement credential does not refill it.
-    with _request_attempt_budget():
-        return await _routed_fetch_budgeted(payload, canonical, model_name, rid, t0, fetch,
-                                            routed, cred, headers, url)
-
-
-async def _routed_fetch_budgeted(payload, canonical, model_name, rid, t0, fetch, routed, cred, headers, url):
-    tried = []
+    """Share one pre-response retry policy and dial budget across all three protocols."""
     recovered = None
-    retried = set()        # Credentials that already used their one no-alternative retry.
-    while True:
-        try:
-            collected = await fetch(routed, cred, headers, url)
-            if tried:
-                # Recover the earlier attempt without erasing a newer failure.
-                observe_recovery(recovered)
-            return collected
-        except (httpx.HTTPError, UpstreamResponseError) as error:
-            status, raw = _upstream_failure(error, model_name, t0, rid)
-            recovered = observe_failure_seq()
-            if isinstance(error, httpx.TransportError):
-                _note_cred_transport_failure(cred)   # Fusion: 传输层连败降权
-            limit = _failover_limit()
-            surface = HTTPException(status_code=status, detail=_safe_err_raw(raw, status),
-                                    headers=error.headers if isinstance(error, UpstreamHTTPError) else None)
-            safe = _failover_safe(error, raw)
-            if safe:
-                next_body, attempt = await run_in_threadpool(_route_retry_attempt, payload, canonical, rid)
-                if attempt is not None:
-                    canonical = next_body
-                    routed, cred, headers, url = attempt
-                    tried = []
-                    _log(f"[{rid}] ↻ 切换模型路由 | {model_name} → {routed.get('model')}")
-                    continue
-            if limit <= 0 or len(tried) > limit or not safe:
-                release_credential(cred)
-                tried.append(cred)
-                raise surface from None
-                raise surface from None
-            tried.append(cred)
+    tried = set()
+    retried = set()
+    with _request_attempt_budget() as budget:
+        while True:
             try:
-                attempt = await run_in_threadpool(_route_chat, payload, canonical, rid,
-                                                  tried={_cred_manager(item) for item in tried})
-            except HTTPException:
-                # No alternative account: hand the reservation back and retry this one, so a
-                # single-account pool keeps the connection retry it had before the budget.
-                if _retry_same_credential(_cred_manager(cred), retried, error):
-                    tried.pop()
-                    _log(f"[{rid}] ↻ 无备选账号，用剩余预算重试当前凭证 | {model_name}"
-                         f" | 上游 HTTP {status}{_replay_cost_note(error)}")
-                    continue
+                result = await fetch(routed, cred, headers, url)
+            except (httpx.HTTPError, UpstreamResponseError) as error:
+                status, raw = _upstream_failure(error, model_name, t0, rid)
+                recovered = observe_failure_seq()
+                if isinstance(error, httpx.TransportError) and not isinstance(error, UpstreamProtocolError):
+                    _note_cred_transport_failure(cred)
+                surface = HTTPException(status_code=status, detail=_safe_err_raw(raw, status),
+                                        headers=error.headers if isinstance(error, UpstreamHTTPError) else None)
+                if not budget.remaining or not _failover_safe(error, raw):
+                    release_credential(cred)
+                    raise surface from None
+
+                # Try subsequent model routes first. A failed search must not leave the
+                # request bound to the wrong model when retrying the current route.
+                candidate = _next_route_body(canonical)
+                if candidate is not None:
+                    try:
+                        next_body, attempt = await run_in_threadpool(_route_chat_with_routes, payload, candidate, rid)
+                    except HTTPException:
+                        model_policy.bind_route(CONFIG, canonical["model"], canonical["_route_index"])
+                    else:
+                        release_credential(cred)
+                        if not budget.grant():
+                            budget.release()
+                        canonical = next_body
+                        routed, cred, headers, url = attempt
+                        tried.clear()
+                        _log(f"[{rid}] ↻ 切换模型路由 | {model_name} → {routed.get('model')}")
+                        continue
+
+                limit = _failover_limit()
+                if len(tried) >= limit:
+                    release_credential(cred)
+                    raise surface from None
+                manager = _cred_manager(cred)
+                tried.add(manager)
+                try:
+                    attempt = await run_in_threadpool(_route_chat, payload, canonical, rid, tried=tried)
+                except HTTPException:
+                    attempt = None
+                if attempt is None or _cred_manager(attempt[1]) in tried:
+                    if attempt is not None and attempt[1] is not cred:
+                        release_credential(attempt[1])
+                    if _retry_same_credential(manager, retried, error):
+                        tried.remove(manager)
+                        _log(f"[{rid}] ↻ 无备选账号，用剩余预算重试当前凭证 | {model_name}"
+                             f" | 上游 HTTP {status}{_replay_cost_note(error)}")
+                        continue
+                    release_credential(cred)
+                    raise surface from None
                 release_credential(cred)
-                raise surface from None
-            if _cred_manager(attempt[1]) in {_cred_manager(item) for item in tried}:
-                release_credential(cred)
-                if _retry_same_credential(_cred_manager(cred), retried, error):
-                    tried.pop()
-                    _log(f"[{rid}] ↻ 路由回到同一凭证，用剩余预算重试 | {model_name}"
-                         f" | 上游 HTTP {status}{_replay_cost_note(error)}")
-                    continue
-                raise surface from None
-            if not _failover_budget_allows_next():
-                release_credential(cred)
-                raise surface from None
-            release_credential(cred)         # Only now is the previous lease really done.
-            routed, cred, headers, url = attempt
-            _release_failover_reservation()
-            _log(f"[{rid}] ↻ 换凭证重放 {len(tried)}/{limit} | {model_name} | 上游 HTTP "
-                 f"{status} → {profile_for_headers(headers)}"
-                 f"{_replay_cost_note(error)}")
+                routed, cred, headers, url = attempt
+                budget.release()
+                _log(f"[{rid}] ↻ 换凭证重放 {len(tried)}/{limit} | {model_name} | 上游 HTTP "
+                     f"{status} → {profile_for_headers(headers)}{_replay_cost_note(error)}")
+            else:
+                if recovered is not None:
+                    observe_recovery(recovered)
+                return result
 
 
 def _wrap_agenttool_error(status: int, raw: bytes, error) -> HTTPException:
@@ -7707,8 +7510,7 @@ async def create_response(request: Request,
         f"{projection_stats.get('truncated_projected_bytes', 0)}"
     )
     # Keep blocking credential selection and refresh off the event loop.
-    prepared = chat_body        # Preserve canonical input for routing policy checks.
-    chat_body, attempt = await run_in_threadpool(_route_chat_with_routes, payload, chat_body, rid)
+    prepared, attempt = await run_in_threadpool(_route_chat_with_routes, payload, chat_body, rid)
     chat_body, cred, headers, url = attempt
     _log_json(f"[{rid}] RESPONSES → CHAT BODY (预览)", chat_body)
     t0 = time.time()
@@ -7824,6 +7626,7 @@ async def _stream_adapted(url, headers, body, model_name, t0, rid, cred=None, *,
     state = {}
     tracker = None
     declared_names = _declared_tool_names(body)
+    uncoalesced = None
     # Gateway web tools replay one aggregated result, which the realtime accumulator never sees.
     realtime = policy.realtime and not body.get("_server_tools")
     if realtime:
@@ -7858,6 +7661,7 @@ async def _stream_adapted(url, headers, body, model_name, t0, rid, cred=None, *,
         upstream = _chat_sse_lines(url, headers, body, model_name, t0, rid, cred,
                                    policy=policy, tracker=tracker, state=state)
         if not realtime:
+            uncoalesced = upstream
             upstream = _coalesce_reasoning_sse(
                 upstream, max_bytes=policy.max_collect_bytes,
                 live=not bool(CONFIG.get("coalesce_reasoning", True)))
@@ -7901,7 +7705,8 @@ async def _stream_adapted(url, headers, body, model_name, t0, rid, cred=None, *,
     finally:
         # Close the nested Chat generator explicitly; do not wait for GC after
         # an adapter error, disconnect or cancellation.
-        await _close_stream(upstream)
+        await close_stream(upstream)
+        await close_stream(uncoalesced)
 
 
 async def _stream_responses(url: str, headers: dict, body: dict,
@@ -7911,7 +7716,7 @@ async def _stream_responses(url: str, headers: dict, body: dict,
         async for chunk in stream:
             yield chunk
     finally:
-        await _close_stream(stream)
+        await close_stream(stream)
 
 
 # ---------------------------------------------------------------------------
@@ -7950,8 +7755,7 @@ async def create_message(request: Request,
     rid = _request_id()
     _log(f"[{rid}] ▶ ANTHROPIC {model_name} | msgs={len(chat_messages)} | anthropic_msgs={len(messages)}")
     # Keep blocking credential selection and refresh off the event loop.
-    prepared = chat_body        # Preserve canonical input for routing policy checks.
-    chat_body, attempt = await run_in_threadpool(_route_chat_with_routes, payload, chat_body, rid)
+    prepared, attempt = await run_in_threadpool(_route_chat_with_routes, payload, chat_body, rid)
     chat_body, cred, headers, url = attempt
     _log_json(f"[{rid}] ANTHROPIC → CHAT BODY (预览)", chat_body)
     t0 = time.time()
@@ -8267,7 +8071,7 @@ async def _stream_anthropic(url: str, headers: dict, body: dict,
         async for chunk in stream:
             yield chunk
     finally:
-        await _close_stream(stream)
+        await close_stream(stream)
 
 
 @app.post("/v1/messages/count_tokens")

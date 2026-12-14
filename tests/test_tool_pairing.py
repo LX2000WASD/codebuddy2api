@@ -393,7 +393,7 @@ class WireLevelTests(unittest.TestCase):
     """
 
     def setUp(self):
-        self.fx = fixtures.RegionRoutingTests()
+        self.fx = fixtures.RegionRoutingFixture()
         self.addCleanup(self.fx.doCleanups)
         self.fx.setUp()
         self.fx.allowed_profiles = set(fixtures.PROFILES)

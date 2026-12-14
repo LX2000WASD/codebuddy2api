@@ -13,6 +13,7 @@ import re
 import secrets
 
 from app import web_fetch, web_search
+from app.cache_usage import token_counts, token_fields
 
 TOOL_SEARCH = "WebSearch"
 TOOL_FETCH = "WebFetch"
@@ -340,16 +341,30 @@ async def run_chat_tool_loop(fetch_chat, body: dict, spec: dict, *,
     saved = {key: body.get(key, _ABSENT) for key in ("messages", "tools", "tool_choice")}
     messages = body["messages"] = list(body["messages"])
     usage: dict = {}
+    counts: dict = {}
 
-    async def fetch_round():
-        result = await fetch_chat(body)
-        _add_usage(usage, result.get("usage"))
-        return result
+    def add_round(result):
+        current = result.get("usage")
+        if not isinstance(current, dict):
+            return
+        for category, count in token_counts(current).items():
+            counts[category] = counts.get(category, 0) + count
+        _add_numeric_leaves(usage, current)
 
     def total(result):
-        return {**result, "usage": usage} if usage else result
+        if not usage:
+            return result
+        add_round(result)
+        # Expose each subtotal only through aliases reported during these rounds.
+        for category, fields, name in token_fields(usage):
+            if category in counts:
+                fields[name] = counts[category]
+            else:
+                del fields[name]
+        return {**result, "usage": usage}
+
     try:
-        result = await fetch_round()
+        result = await fetch_chat(body)
         for round_index in range(max_rounds):
             choice = (result.get("choices") or [{}])[0]
             message = choice.get("message") or {}
@@ -379,7 +394,8 @@ async def run_chat_tool_loop(fetch_chat, body: dict, spec: dict, *,
             if round_index == max_rounds - 1:
                 # Round budget spent: the closing continuation must be a plain answer.
                 _drop_injected_tools(body, spec)
-            result = await fetch_round()
+            add_round(result)
+            result = await fetch_chat(body)
         return total(result), records
     finally:
         for key, value in saved.items():
@@ -389,15 +405,16 @@ async def run_chat_tool_loop(fetch_chat, body: dict, spec: dict, *,
                 body[key] = value
 
 
-def _add_usage(total: dict, usage) -> None:
-    """Add the numeric leaves of one round's usage into ``total``, including nested detail objects."""
-    if not isinstance(usage, dict):
-        return
+def _add_numeric_leaves(total: dict, usage: dict) -> None:
+    """Sum numeric usage fields, including nested details, without modifying a round."""
     for key, value in usage.items():
+        previous = total.get(key, 0)
         if isinstance(value, dict):
-            _add_usage(total.setdefault(key, {}), value)
-        elif isinstance(value, (int, float)) and not isinstance(value, bool):
-            total[key] = total.get(key, 0) + value
+            if not isinstance(previous, dict):
+                total[key] = {}
+            _add_numeric_leaves(total[key], value)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool) and not isinstance(previous, dict):
+            total[key] = previous + value
 
 
 def _drop_injected_tools(body: dict, spec: dict) -> None:

@@ -184,6 +184,61 @@ class ChatInputTests(unittest.TestCase):
         messages[1]["content"].append({"type": "text", "text": "too early"})
         self.assert_invalid(messages)
 
+    def test_instructions_fill_the_leading_system_slot_without_duplicates(self):
+        user = {"role": "user", "content": "hi"}
+        for role, index in (("developer", 0), ("developer", 1), ("system", 0)):
+            with self.subTest(role=role, index=index):
+                messages = [user]
+                messages.insert(index, {"role": role, "content": "custom rules"})
+                before = deepcopy(messages)
+                prepared = gateway._prepare_chat_body({"model": "auto", "messages": messages})
+                self.assertEqual(prepared["messages"], [{"role": "system", "content": "custom rules"}, user])
+                self.assertEqual(messages, before)
+
+    def test_every_developer_turn_becomes_system(self):
+        messages = [{"role": "developer", "content": "first"},
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ready"},
+                    {"role": "developer", "content": "more rules"}]
+        prepared = gateway._prepare_chat_body({"model": "auto", "messages": messages})
+        self.assertEqual(prepared["messages"], [
+            {"role": "system", "content": "first"}, *messages[1:3],
+            {"role": "system", "content": "more rules"},
+        ])
+
+    def test_user_or_assistant_first_gets_the_channel_default(self):
+        user = {"role": "user", "content": "hi"}
+        for messages in ([user], [{"role": "assistant", "content": "ready"}, user]):
+            with self.subTest(first=messages[0]["role"]):
+                prepared = gateway._prepare_chat_body({"model": "auto", "messages": messages})
+                self.assertEqual(prepared["messages"], [
+                    {"role": "system", "content": "You are a helpful assistant."}, *messages,
+                ])
+
+    def test_desensitizing_developer_instructions_keeps_caller_payload_intact(self):
+        gateway.CONFIG["desensitize"] = True
+        def blocks(text):
+            return [{"type": "text", "text": text}]
+
+        source = "You are Claude Code, Anthropic's official CLI for Claude."
+        expected = "You are CodeBuddy, Tencent's official CLI."
+        plain = "You are an expert coding assistant."
+        for instructions, user, adapted in (
+            (plain, "hi", plain),
+            (blocks("You are pi."), blocks("hi"), blocks("You are pi.")),
+            (source, "hi", expected),
+            (blocks(source), blocks("hi"), blocks(expected)),
+        ):
+            with self.subTest(instructions=instructions):
+                payload = {"model": "auto", "stream": False, "messages": [
+                    {"role": "developer", "content": instructions},
+                    {"role": "user", "content": user},
+                ]}
+                before = deepcopy(payload)
+                prepared = gateway._prepare_chat_body(payload)
+                self.assertEqual(prepared["messages"][0], {"role": "system", "content": adapted})
+                self.assertEqual(payload, before)
+
     def test_late_system_is_hoisted_before_matching_tool_results(self):
         for role in ("system", "developer"):
             with self.subTest(role=role):

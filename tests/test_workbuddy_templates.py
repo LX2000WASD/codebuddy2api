@@ -68,9 +68,13 @@ class WorkBuddyTextTests(unittest.TestCase):
         self.assertEqual(desensitize_module.desensitize_channel_text(source + "\nNext instruction."),
                          expected + "\nNext instruction.")
         self.assertEqual(desensitize_module.desensitize_channel_text(expected), expected)
-        variant = "You are a coding agent powered by the deepseek-v4.1-flash model."
-        self.assertEqual(desensitize_module.desensitize_channel_text(variant), WORKBUDDY
-                         + ". This conversation is powered by the deepseek-v4.1-flash model.")
+        for text in (
+            "You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode.",
+            "The runtime context names the DeepSeek Harness implementation checkout.",
+            "You are not signed in to DeepSeek Harness.",
+        ):
+            with self.subTest(preserved=text):
+                self.assertEqual(desensitize_module.desensitize_channel_text(text), text)
 
     def test_template_matching_ignores_case_and_whitespace(self):
         for source, expected in (
@@ -89,15 +93,11 @@ class WorkBuddyTextTests(unittest.TestCase):
     def test_text_that_already_contains_zero_width_characters_is_left_alone(self):
         # Nothing inserts zero-width separators any more, so a phrase that already carries
         # them is not our client's text and must not be rewritten into shape.
-        for source, expected in (
-            *((identity, CODEBUDDY) for identity in IDENTITIES),
-            (MAIN_BRANCH, MAIN_BRANCH_FIXED),
-        ):
-            variant = re.sub(r"([A-Za-z])([A-Za-z]+)", rf"\1{ZWSP}\2", source)
-            with self.subTest(source=source):
-                self.assertEqual(desensitize_text(variant), variant)
-                self.assertEqual(desensitize_text(re.sub(r" +", f" {ZWSP}\t", source.upper())),
-                                 re.sub(r" +", f" {ZWSP}\t", source.upper()))
+        for source in (*IDENTITIES, MAIN_BRANCH):
+            for variant in (re.sub(r"([A-Za-z])([A-Za-z]+)", rf"\1{ZWSP}\2", source),
+                            re.sub(r" +", f" {ZWSP}\t", source.upper())):
+                with self.subTest(variant=variant):
+                    self.assertEqual(desensitize_text(variant), variant)
 
     def test_surrounding_whitespace_is_not_globally_normalized(self):
         prefix = " \tHeader  with   spaces\n\n\n"
@@ -110,7 +110,6 @@ class WorkBuddyTextTests(unittest.TestCase):
         source = CLAUDE_CLI + ". Refuse malware.\n" + MAIN_BRANCH + ": main"
         expected = CODEBUDDY + ". Refuse malware.\n" + MAIN_BRANCH_FIXED + ": main"
         self.assertEqual(desensitize_text(source), expected)
-        self.assertNotIn(ZWSP, desensitize_text(source))
 
     def test_near_matches_and_unrelated_brand_references_are_not_rewritten(self):
         samples = (
@@ -132,7 +131,6 @@ class WorkBuddyTextTests(unittest.TestCase):
         self.assertEqual(once.count(CODEBUDDY), len(IDENTITIES))
         self.assertIn(MAIN_BRANCH_FIXED + ": main.", once)
         self.assertEqual(desensitize_text(once), once)
-        self.assertEqual(desensitize_text(desensitize_text(once)), once)
 
 
 class WorkBuddyBodyTests(unittest.TestCase):
@@ -183,16 +181,14 @@ class WorkBuddyBodyTests(unittest.TestCase):
                             self.assertEqual(body, before)
                             self.assertEqual(desensitize_module.desensitize_channel_body(out), out)
 
-    def test_channel_identity_guard_covers_all_official_dsh_modes(self):
-        shared_modes = ("standard", "ptc", "cordis", "headless", "web", "sdk", "acp")
-        for mode in shared_modes:
-            for model in ("deepseek-v4-flash", "deepseek-v4.1-flash", "openai/gpt-5.4", "{{model}}"):
-                with self.subTest(mode=mode, model=model):
-                    source = f"You are a coding agent powered by the {model} model."
-                    expected = WORKBUDDY + f". This conversation is powered by the {model} model."
-                    actual = desensitize_module.desensitize_channel_text(source)
-                    self.assertEqual(actual, expected)
-                    self.assertEqual(desensitize_module.desensitize_channel_text(actual), actual)
+    def test_channel_identity_guard_covers_model_and_surface_variants(self):
+        for model in ("deepseek-v4-flash", "deepseek-v4.1-flash", "openai/gpt-5.4", "{{model}}"):
+            with self.subTest(model=model):
+                source = f"You are a coding agent powered by the {model} model."
+                expected = WORKBUDDY + f". This conversation is powered by the {model} model."
+                actual = desensitize_module.desensitize_channel_text(source)
+                self.assertEqual(actual, expected)
+                self.assertEqual(desensitize_module.desensitize_channel_text(actual), actual)
 
         variant = re.sub(r" +", "\t \n", "You are a coding agent powered by the deepseek-v4.1-flash model.")
         self.assertEqual(desensitize_module.desensitize_channel_text(variant), WORKBUDDY
@@ -246,14 +242,6 @@ class WorkBuddyBodyTests(unittest.TestCase):
         self.assertIn(image, content)
         self.assertEqual(content[-1]["text"], "hello")
         self.assertEqual(system_as_user_body(out), out)
-
-        for source in (
-            "You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode.",
-            "The runtime context names the DeepSeek Harness implementation checkout.",
-            "You are not signed in to DeepSeek Harness.",
-        ):
-            with self.subTest(preserved=source):
-                self.assertEqual(desensitize_module.desensitize_channel_text(source), source)
 
     def test_channel_identity_guard_is_narrow_and_preserves_message_fields(self):
         source = "You are an AI agent powered by DeepSeek Harness."
@@ -379,49 +367,42 @@ class WorkBuddyBodyTests(unittest.TestCase):
 
     def test_real_conversation_tool_outputs_and_tool_schema_values_are_unchanged(self):
         quoted = CLAUDE_CLI + ".\n" + MAIN_BRANCH + ": main. Refuse malware."
+        body = {
+            "model": "Claude Code",
+            "messages": [
+                {"role": "system", "content": CLAUDE_CLI + "."},
+                {"role": "user", "content": quoted},
+                {"role": "user", "content": [{"type": "text", "text": quoted}]},
+                {"role": "assistant", "content": quoted, "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "Claude Code", "arguments": quoted},
+                }]},
+                {"role": "assistant", "content": [{"type": "text", "text": quoted}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": quoted},
+                {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": quoted}]},
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "Claude Code",
+                "description": quoted,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "Anthropic": {"type": "string", "const": CLAUDE_CLI},
+                        "branch": {"type": "string", "enum": [MAIN_BRANCH, quoted]},
+                    },
+                    "required": ["Anthropic"],
+                    "additionalProperties": False,
+                },
+            }}],
+        }
+        before = copy.deepcopy(body)
         for compact in (False, True):
-            for _unused in (False, True):
-                with self.subTest(compact=compact):
-                    body = {
-                        "model": "Claude Code",
-                        "messages": [
-                            {"role": "system", "content": CLAUDE_CLI + "."},
-                            {"role": "user", "content": quoted},
-                            {"role": "user", "content": [{"type": "text", "text": quoted}]},
-                            {"role": "assistant", "content": quoted, "tool_calls": [{
-                                "id": "call_1", "type": "function",
-                                "function": {"name": "Claude Code", "arguments": quoted},
-                            }]},
-                            {"role": "assistant", "content": [{"type": "text", "text": quoted}]},
-                            {"role": "tool", "tool_call_id": "call_1", "content": quoted},
-                            {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": quoted}]},
-                        ],
-                        "tools": [{"type": "function", "function": {
-                            "name": "Claude Code",
-                            "description": quoted,
-                            "parameters": {
-                                "type": "object",
-                                "properties": {
-                                    "Anthropic": {"type": "string", "const": CLAUDE_CLI},
-                                    "branch": {"type": "string", "enum": [MAIN_BRANCH, quoted]},
-                                },
-                                "required": ["Anthropic"],
-                                "additionalProperties": False,
-                            },
-                        }}],
-                    }
-                    before = copy.deepcopy(body)
-                    out = desensitize_body(
-                        body, roles=("system", "developer"), compact_harness=compact,
-                    )
-                    self.assertEqual(out["messages"][1:], before["messages"][1:])
-                    self.assertEqual(out["model"], before["model"])
-                    # Tool definitions are never rewritten: the model keeps the schema it was given.
-                    self.assertEqual(out["tools"], before["tools"])
-                    function = out["tools"][0]["function"]
-                    self.assertEqual(function["name"], "Claude Code")
-                    self.assertEqual(function["parameters"], before["tools"][0]["function"]["parameters"])
-                    self.assertEqual(body, before)
+            with self.subTest(compact=compact):
+                out = desensitize_body(body, roles=("system", "developer"), compact_harness=compact)
+                self.assertEqual(out["messages"][1:], before["messages"][1:])
+                self.assertEqual(out["model"], before["model"])
+                self.assertEqual(out["tools"], before["tools"])
+                self.assertEqual(body, before)
 
 
 class WorkBuddyGitStatusTests(unittest.TestCase):
@@ -482,24 +463,12 @@ class WorkBuddyGitStatusTests(unittest.TestCase):
         ])
 
 
-    def test_harness_option_off_leaves_official_user_message_unchanged(self):
-        source = (
-            "gitStatus: " + GIT_STATUS_INTRO + "\nCurrent branch: feature/work\n"
-            + CLAUDE_CLI + ".\n" + MAIN_BRANCH + ": main"
-        )
-        for blocks in (False, True):
-            for compact in (False, True):
-                with self.subTest(blocks=blocks, compact=compact):
-                    body = {"messages": [{"role": "user", "content": text_content(source, blocks)}]}
-                    before = copy.deepcopy(body)
-                    self.assertEqual(desensitize_body(body, compact_harness=compact), before)
-                    self.assertEqual(body, before)
-
-    def test_real_user_quotes_and_incomplete_harness_markers_are_unchanged(self):
+    def test_user_git_status_quotes_and_incomplete_harness_markers_are_unchanged(self):
         fixed = CLAUDE_CLI + ".\n" + MAIN_BRANCH + ": main"
         official = "gitStatus: " + GIT_STATUS_INTRO + "\nCurrent branch: feature/work\n" + fixed
         samples = (
             fixed,
+            official,
             "Please explain these two lines:\n" + fixed,
             "Please explain this quoted status:\n" + official,
             "```text\n" + official + "\n```",
@@ -533,7 +502,6 @@ class WordBoundaryTests(unittest.TestCase):
                      "Dual-use security tools (C2 frameworks, credential testing) require authorization."):
             with self.subTest(text=text):
                 self.assertEqual(desensitize_text(text), text)
-                self.assertNotIn(ZWSP, desensitize_text(text))
 
 
 if __name__ == "__main__":
