@@ -1418,7 +1418,8 @@ class RealtimeAuditTests(unittest.TestCase):
         record = store.list_records()["items"][0]
         self.assertEqual((record["outcome"], record["stream_mode"], record["total_tokens"]),
                          ("error", "realtime", 5))
-        self.assertTrue(record["error_code"])
+        self.assertEqual((record["error_code"], record["tool_reason"], record["response_state"]),
+                         ("invalid_tool_arguments", "invalid_arguments", "failed"))
 
 
 class StreamPolicyTests(unittest.TestCase):

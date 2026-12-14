@@ -177,6 +177,50 @@ describe("credential detail drawer request budget", () => {
     ]);
   });
 
+  it("shows only confirmed delivery and tool details in the account timeline", async () => {
+    mockRow();
+    const failed = {
+      kind: "request",
+      outcome: "error",
+      status_code: 200,
+      error_code: "invalid_tool_identity",
+      total_tokens: 42,
+    };
+    drawerReads().mockResolvedValue({
+      data: {
+        items: [
+          {
+            ...failed,
+            id: "partial",
+            started_at: 3,
+            response_state: "partial",
+            tool_reason: "missing_name",
+            upstream_code: "invalid_tool_identity",
+          },
+          { ...failed, id: "legacy", started_at: 2, tool_reason: "private-name" },
+          {
+            id: "limited",
+            kind: "request",
+            started_at: 1,
+            outcome: "success",
+            response_state: "truncated",
+          },
+        ],
+      },
+    });
+    render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+    const history = await screen.findByRole("list", { name: "健康时间线" });
+    const [partial, legacy, limited] = within(history).getAllByRole("listitem");
+    expect(partial.textContent).toContain("正文已输出，工具调用校验失败");
+    expect(partial.textContent).toContain("缺少工具名称");
+    expect(partial.textContent?.match(/invalid_tool_identity/g)).toHaveLength(1);
+    expect(legacy.textContent).toContain("工具调用标识无效，具体原因不详");
+    expect(legacy.textContent).not.toMatch(/正文已输出|缺少工具名称/);
+    expect(limited.textContent).toContain("达到长度上限，正常截断");
+    expect(history.textContent).not.toMatch(/原因未确认|private-name/);
+  });
+
   it("ignores a late response from another credential even if its adapter ignores abort", async () => {
     vi.mocked(useResource).mockReturnValue({
       data: [row, { ...row, id: "two", name: "two.info" }],

@@ -28,6 +28,15 @@ _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/@-]{1,160}$")
 # requests in 7 days). A URL is not a secret; the credential-shaped markers below are.
 _SECRET = re.compile(r"(?i)(bearer|sk-|cb-|access[_-]?token|refresh[_-]?token|api[_-]?key|eyJ)")
 
+_RESPONSE_STATES = {"success": ("complete", "truncated"), "error": ("partial", "failed"),
+                    "cancelled": ("cancelled",)}
+_TOOL_ERRORS = ("invalid_tool_identity", "invalid_tool_arguments")
+_TOOL_REASONS = frozenset((
+    "missing_id", "missing_name", "duplicate_id", "conflicting_id", "conflicting_name",
+    "conflicting_index", "ambiguous_fragment", "invalid_shape", "unsupported_function_call",
+    "undeclared_name", "missing_calls", "invalid_arguments", "conflicting_arguments", "truncated_call",
+))
+
 _HEALTH_STAGES = ("upstream_error", "upstream_sse_error", "upstream_circuit_open")
 _HEALTH_CAUSES = ("restriction", "channel", "access_denied", "shared_outage", "queue_full",
                   "model_busy", "rate_limit", "quota", "auth", "model", "request", "server", "unknown")
@@ -250,6 +259,11 @@ def number(value: Any) -> int | float | None:
         return None
 
 
+def safe_tool_reason(value: Any) -> str | None:
+    """A tool name or argument can look like a safe identifier; only accept known reasons."""
+    return value if isinstance(value, str) and value in _TOOL_REASONS else None
+
+
 def safe_attempt(value: Any) -> dict:
     if not isinstance(value, dict):
         return {}
@@ -260,20 +274,98 @@ def safe_attempt(value: Any) -> dict:
         clean = safe_label(value.get(key))
         if clean is not None:
             result[key] = clean
-    for key in ("upstream_msg",):
-        clean = safe_diagnostic(value.get(key))
-        if clean is not None:
-            result[key] = clean
-    for key in ("upstream_body",):
-        clean = safe_body(value.get(key))
-        if clean is not None:
-            result[key] = clean
+    if (reason := safe_tool_reason(value.get("tool_reason"))) is not None:
+        result["tool_reason"] = reason
+    # Tool diagnostics are structural only, never free-form frames or arguments.
+    if result.get("code") not in _TOOL_ERRORS and "tool_reason" not in result:
+        if (message := safe_diagnostic(value.get("upstream_msg"))) is not None:
+            result["upstream_msg"] = message
+        if (body := safe_body(value.get("upstream_body"))) is not None:
+            result["upstream_body"] = body
     for key in ("status_code", "duration_ms", "attempt", "retry_after", "max_attempts", "total_tokens",
                 "attempt_index", "dropped", "merged_runs", "merged_messages"):
         clean = number(value.get(key))
         if clean is not None:
             result[key] = clean
     return result
+
+
+def terminal_tool_failure(attempts, credential=None) -> dict | None:
+    """Only the terminal attempt can explain a generic error, never a recovered generation."""
+    if not isinstance(attempts, (list, tuple)) or not attempts:
+        return None
+    prior = reversed(attempts)
+    last = next(prior)
+    # The observer appends a local parsing note after the upstream trace.
+    if (isinstance(last, dict) and last.get("stage") == "observer"
+            and last.get("code") == "bounded_parse_skipped"):
+        last = next(prior, None)
+    # Local validation may wrap the SSE error in a synthetic 502. No other
+    # trailing event is transparent, including retries and overflow markers.
+    wrapper = None
+    if (isinstance(last, dict) and last.get("stage") == "upstream_http_error"
+            and last.get("status_code", 502) == 502 and last.get("error_code") == "invalid_tool_calls"):
+        wrapper = last
+        last = next(prior, None)
+    if (not isinstance(last, dict) or last.get("stage") not in ("upstream_sse", "tool_args_exhausted")
+            or last.get("code") not in _TOOL_ERRORS or last.get("outcome") not in (None, "error")
+            or (wrapper and last["stage"] != "upstream_sse")):
+        return None
+
+    # Legacy SSE entries often lack a credential. The opening dial can veto
+    # attribution, but an older dial must never supply a missing failure.
+    identity = {"credential": credential}
+    for entry in reversed(attempts):
+        if not isinstance(entry, dict):
+            return None
+        stage = entry.get("stage")
+        if entry is not last and entry is not wrapper and stage not in ("upstream_http", "upstream_attempt"):
+            continue
+        for key in ("credential", "attempt_id", "attempt_index"):
+            value = entry.get(key)
+            if value is not None:
+                if identity.get(key) not in (None, value):
+                    return None
+                identity[key] = value
+        if stage == "upstream_attempt":
+            break
+    return last
+
+
+def _project_response(payload, target, row):
+    """Use the indexed verdict and account even when the legacy JSON lacks them."""
+    outcome = row["outcome"]
+    state = payload.get("response_state")
+    if state in _RESPONSE_STATES.get(outcome, ()):
+        target["response_state"] = state
+    else:
+        target.pop("response_state", None)
+    reason = safe_tool_reason(payload.get("tool_reason"))
+    target.pop("tool_reason", None)
+    if outcome != "error":
+        return
+    code = payload.get("error_code")
+    if code in (None, "upstream_error") or (code in _TOOL_ERRORS and reason is None):
+        failure = terminal_tool_failure(payload.get("attempts"), row["credential"])
+        if failure and code in (None, "upstream_error", failure["code"]):
+            code = failure["code"]
+            reason = reason or safe_tool_reason(failure.get("tool_reason"))
+    if code in _TOOL_ERRORS:
+        target["error_code"] = code
+        if reason is not None:
+            target["tool_reason"] = reason
+
+
+def _request_view(row):
+    payload = json.loads(row["payload"])
+    if isinstance(payload, dict):
+        _project_response(payload, payload, row)
+        attempts = payload.get("attempts")
+        if isinstance(attempts, list):
+            for attempt in attempts:
+                if isinstance(attempt, dict) and "tool_reason" in attempt and not safe_tool_reason(attempt["tool_reason"]):
+                    del attempt["tool_reason"]
+    return payload
 
 
 def _health_item(row, credential):
@@ -296,6 +388,7 @@ def _health_item(row, credential):
         final = row["credential"] == credential
         outcome = row["outcome"] if final else "error"
         if final:
+            _project_response(payload, item, row)
             for key in ("total_tokens", "credit"):
                 if (value := number(payload.get(key))) is not None:
                     item[key] = value
@@ -303,7 +396,7 @@ def _health_item(row, credential):
         # lacking a credential cannot be paired by adjacency across concurrent retries.
         details = {}
         attempts = payload.get("attempts")
-        if outcome == "error" and isinstance(attempts, list):
+        if outcome == "error" and "error_code" not in item and isinstance(attempts, list):
             for attempt in reversed(attempts):
                 if (isinstance(attempt, dict) and attempt.get("stage") in _HEALTH_STAGES
                         and attempt.get("credential") == credential):
@@ -731,6 +824,10 @@ class AuditStore:
         if result["started_at"] is None:
             result["started_at"] = time.time()
         result["outcome"] = source.get("outcome") if source.get("outcome") in ("success", "error", "cancelled") else "error"
+        if (state := source.get("response_state")) in _RESPONSE_STATES[result["outcome"]]:
+            result["response_state"] = state
+        if result["outcome"] == "error" and (reason := safe_tool_reason(source.get("tool_reason"))):
+            result["tool_reason"] = reason
         result["streaming"] = source.get("streaming") is True
         for key in (*METRICS, "duration_ms", "first_token_ms", "status_code"):
             result[key] = number(source.get(key))
@@ -745,13 +842,27 @@ class AuditStore:
         used = 0
         attempts = source.get("attempts", [])
         if isinstance(attempts, (tuple, list)):
-            for item in attempts[:32]:
+            retained = result["attempts"]
+            through = 0
+            for index, item in enumerate(attempts):
+                if index == 32:
+                    break
                 attempt = safe_attempt(item)
-                used += len(json.dumps(attempt).encode())
-                if used > self.preview_limit:
+                size = len(json.dumps(attempt))  # ensure_ascii=True, so one byte per character
+                if used + size > self.preview_limit:
                     break
                 if attempt:
-                    result["attempts"].append(attempt)
+                    used += size
+                    retained.append(attempt)
+                    through = index + 1
+            # A bounded preview must not turn a discarded generation into the
+            # apparent terminal failure. Use the existing trace overflow marker.
+            if through < len(attempts) and terminal_tool_failure(retained, result["credential"]):
+                marker = {"stage": "attempts_truncated"}
+                if len(retained) < 32 and used + len(json.dumps(marker)) <= self.preview_limit:
+                    retained.append(marker)
+                else:
+                    retained[-1] = marker
         return result
 
     def record_request(self, record):
@@ -921,10 +1032,13 @@ class AuditStore:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         def fetch(db):
             params[0] = time.time() - self.retention_days * 86400
-            rows = db.execute(f"SELECT payload,started_at,id FROM {table}{where} ORDER BY started_at DESC,id DESC LIMIT ?", (*params, limit + 1)).fetchall()
+            columns = "payload,started_at,id,outcome,credential" if kind == "request" else "payload,started_at,id"
+            rows = db.execute(f"SELECT {columns} FROM {table}{where} ORDER BY started_at DESC,id DESC LIMIT ?", (*params, limit + 1)).fetchall()
             more = len(rows) > limit
-            rows = rows[:limit]
-            return {"items": [json.loads(row["payload"]) for row in rows],
+            if more:
+                rows.pop()
+            items = [_request_view(row) for row in rows] if kind == "request" else [json.loads(row["payload"]) for row in rows]
+            return {"items": items,
                     "next_cursor": json.dumps([rows[-1]["started_at"], rows[-1]["id"]]) if more else None,
                     "has_more": more}
         return self._read_run(fetch, {"items": [], "next_cursor": None, "has_more": False, "degraded": True})
@@ -941,8 +1055,9 @@ class AuditStore:
 
     def get_request(self, id):
         def fetch(db):
-            row = db.execute("SELECT payload FROM requests WHERE id=? AND started_at>=?", (id, time.time() - self.retention_days * 86400)).fetchone()
-            return json.loads(row[0]) if row else None
+            row = db.execute("SELECT payload,outcome,credential FROM requests WHERE id=? AND started_at>=?",
+                             (id, time.time() - self.retention_days * 86400)).fetchone()
+            return _request_view(row) if row else None
         return self._read_run(fetch)
 
     def dashboard(self, days=30, granularity="auto"):

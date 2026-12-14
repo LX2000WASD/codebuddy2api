@@ -81,6 +81,10 @@ Responses 投影与脱敏都不再修改工具定义或 schema：描述、参数
 
 请求审计的 `attempts[].code` 用 `before_headers` 和 `read_interrupted` 区分响应头前的传输失败和读断；`invalid_sse` 表示帧格式错误，`invalid_tool_identity` 表示归属不明、身份冲突或缺失，`invalid_tool_arguments` 表示参数损坏或不完整。允许修复的聚合结果仍按已有预算重试，以 `tool_args_retry` / `tool_args_exhausted` 记录阶段和 token 数。
 
+旧版 `function_call` 对象为空，或仅包含空字符串、`null` 值的 `name`、`arguments` 时，只是占位符，不算输出，也不会改变 `stop` 或 `length` 终态。真实的旧版调用仍会被拒绝，不会凭空生成 ID。完整快照只有在归属唯一且与所有已有分片一致时才能补齐身份。达到长度上限时若已有工具片段，即使参数可解析为 JSON，也按工具调用截断（`truncated_call`）处理，不重新生成，不放行执行。
+
+[请求日志](webui.zh-CN.md#日志)用 `response_state` 区分成功（`complete`、`truncated`）、失败（`failed`、`partial`）和取消（`cancelled`）。`partial` 要求实际观察到已向客户端发送的正文增量；首字耗时、思考、工具片段和用量都不能单独证明已输出正文。三种协议明确达到长度上限且没有其他错误时均记为 `truncated`，Responses 对外仍返回 `incomplete`，原因为 `max_output_tokens`。工具终态错误在 `error_code` 保留类别，`tool_reason` 可进一步说明 `missing_id`、`ambiguous_fragment` 或 `invalid_arguments` 等原因，不保存工具原文。
+
 实时 Messages 同时只打开一个内容块：当前工具仍增量输出，后续工具、正文或思考块可能等待上游结束，暂存事件字节计入 `max_collect_bytes`。尚未确认身份、未开始内容块的工具不会阻塞其它正文。
 
 实时模式绝不重生成损坏或不完整的工具参数。发送成功终端前，会在终端边界校验工具 ID、名称、已声明名称、JSON object 参数及 `tool_choice`。实时模式下，存在工具调用时还必须带上游 `tool_calls` 结束标记；带工具却标为 `stop` 会拒绝，而 compatible 模式保留旧的兼容接受行为。下游尚未收到字节时，失败保留真实上游 HTTP 状态及既有、有界的响应前换号规则；已发送任何字节后，参数损坏、断连、流错误和预算超限均以协议错误终端结束，不重放或切换凭据。合法的 `length`、拒绝和审核结果保留各自协议区别（Responses 的截断/过滤为 `incomplete`，绝非 `completed`），且不会重生成。因此客户端必须接受「部分正文后跟错误」，不能假定已开流的 SSE 一定成功结束。审计只增加白名单 `stream_mode` 标记及上游实际提供的用量。

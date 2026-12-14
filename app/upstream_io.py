@@ -45,8 +45,10 @@ class UpstreamProtocolError(httpx.RemoteProtocolError):
 class EmptyResponseError(UpstreamResponseError):
     """Keep the existing empty_response wire payload and a separate safe audit category."""
 
-    def __init__(self, *, tool_output=False):
+    def __init__(self, *, tool_output=False, truncated=False):
         self.code = "invalid_tool_identity" if tool_output else "invalid_sse"
+        if tool_output:
+            self.tool_reason = "truncated_call" if truncated else "missing_calls"
         raw = {"error": {"type": "upstream_error", "code": "empty_response",
                          "message": "Upstream SSE ended without output"}}
         super().__init__(502, json.dumps(raw).encode("utf-8"))
@@ -252,22 +254,39 @@ def parse_retry_headers(headers, *, now=None) -> int | None:
     return _retry_delay(deadline - now)
 
 
-class _InvalidToolIdentity(UpstreamProtocolError):
+class _InvalidTool(UpstreamProtocolError):
+    def __init__(self, tool_reason):
+        self.tool_reason = tool_reason
+        super().__init__(f"{self.code}: {tool_reason}")
+
+
+class _InvalidToolIdentity(_InvalidTool):
     code = "invalid_tool_identity"
 
 
-class _InvalidToolArguments(UpstreamProtocolError):
+class _InvalidToolArguments(_InvalidTool):
     code = "invalid_tool_arguments"
 
 
-def _append_field(buffer, value, charge, *, snapshot, conflict=UpstreamProtocolError):
+def _strip_legacy_call(fields):
+    """Discard only an empty legacy envelope. A real function_call has no safe call ID."""
+    if not isinstance(fields, dict) or "function_call" not in fields:
+        return False
+    call = fields.pop("function_call")
+    if call in (None, "") or (isinstance(call, dict) and all(
+            key in ("name", "arguments") and value in (None, "") for key, value in call.items())):
+        return True
+    raise _InvalidToolIdentity("unsupported_function_call")
+
+
+def _append_field(buffer, value, charge, *, snapshot, conflict=UpstreamProtocolError, reason="conflicting snapshot"):
     """Append a delta or the missing suffix of a cumulative field."""
     if value is None:
         return ""
     if snapshot:
         length = buffer.tell()
         if length > len(value) or not value.startswith(buffer.getvalue()):
-            raise conflict("conflicting snapshot")
+            raise conflict(reason)
         value = value[length:]
     if value:
         if charge is not None:
@@ -299,24 +318,48 @@ class _CollectedCall:
         self.shared_prefix = False
 
     def snapshot_row(self, available):
-        if self.sealed or not self.id.tell():
-            raise _InvalidToolIdentity("Snapshot omits a known call")
+        # A complete snapshot must account for every previous slot. Only its
+        # last unmatched row can supply an ID without an index or ID anchor.
+        if len(available) == 1:
+            i, (index, call_id, name, _) = available[0]
+            if index is not None and self.index not in (None, index):
+                raise _InvalidToolIdentity("conflicting_index")
+            if not self.id.tell():
+                if not (self.name.tell() or self.arguments.tell()):
+                    raise _InvalidToolIdentity("ambiguous_fragment")
+                if not call_id:
+                    raise _InvalidToolIdentity("missing_id")
+                if not name:
+                    raise _InvalidToolIdentity("missing_name")
+            return i  # snapshot() still checks every populated field, including sealed identities.
+        if self.sealed:
+            raise _InvalidToolIdentity("missing_calls")
+        if not self.id.tell():
+            raise _InvalidToolIdentity("ambiguous_fragment")
         prefixes = [(i, name, args) for i, (index, call_id, name, args) in available
                     if (index is None or self.index in (None, index)) and _extends(self.id, call_id)]
         matches = [i for i, name, args in prefixes
                    if _extends(self.name, name) and _extends(self.arguments, args)]
-        if not matches and len(prefixes) == 1 and _extends(self.name, prefixes[0][1]):
-            raise _InvalidToolArguments("Conflicting tool argument snapshot")
+        if not matches and len(prefixes) == 1:
+            if _extends(self.name, prefixes[0][1]):
+                raise _InvalidToolArguments("conflicting_arguments")
+            raise _InvalidToolIdentity("conflicting_name")
         if len(matches) != 1:
-            raise _InvalidToolIdentity("Missing or ambiguous upstream tool snapshot")
+            raise _InvalidToolIdentity("ambiguous_fragment" if matches else "missing_calls")
         return matches[0]
 
     def snapshot(self, call_id, name, arguments, charge):
-        for buffer, value in ((self.id, call_id), (self.name, name)):
-            if self.sealed and buffer.tell() and not _matches(buffer, value):
-                raise _InvalidToolIdentity("Changed upstream tool identity")
-            _append_field(buffer, value or "", charge, snapshot=True, conflict=_InvalidToolIdentity)
-        _append_field(self.arguments, arguments or "", charge, snapshot=True, conflict=_InvalidToolArguments)
+        for buffer, value, missing, conflict in (
+                (self.id, call_id, "missing_id", "conflicting_id"),
+                (self.name, name, "missing_name", "conflicting_name")):
+            if buffer.tell():
+                if not value:
+                    raise _InvalidToolIdentity(missing)
+                if self.sealed and not _matches(buffer, value):
+                    raise _InvalidToolIdentity(conflict)
+            _append_field(buffer, value or "", charge, snapshot=True, conflict=_InvalidToolIdentity, reason=conflict)
+        _append_field(self.arguments, arguments or "", charge, snapshot=True,
+                      conflict=_InvalidToolArguments, reason="conflicting_arguments")
 
     def delta(self, call_id, name, arguments, charge, declared_names):
         """Append fragments and report whether the sender repeated the current ID."""
@@ -327,12 +370,12 @@ class _CollectedCall:
             self.confirmed or _name_reference(name, declared_names, repeated_id))
         if call_id and not repeated_id:
             if self.id.tell() and (self.sealed or name_reference):
-                raise _InvalidToolIdentity("Conflicting upstream tool id")
+                raise _InvalidToolIdentity("conflicting_id")
             _append_field(self.id, call_id, charge, snapshot=False)
             self.shared_prefix = False
         if name and not name_reference:
             if self.sealed and self.name.tell():
-                raise _InvalidToolIdentity("Conflicting upstream tool name")
+                raise _InvalidToolIdentity("conflicting_name")
             _append_field(self.name, name, charge, snapshot=False)
         _append_field(self.arguments, arguments, charge, snapshot=False)
         return repeated_id
@@ -376,12 +419,12 @@ def _name_reference(piece, declared_names, repeated_id):
     if not declared_names:
         if repeated_id:
             return True
-        raise _InvalidToolIdentity("Ambiguous repeated tool name")
+        raise _InvalidToolIdentity("ambiguous_fragment")
     if piece not in declared_names:
         return False
     doubled = piece + piece
     if any(name.startswith(doubled) for name in declared_names):
-        raise _InvalidToolIdentity("Ambiguous declared tool name")
+        raise _InvalidToolIdentity("ambiguous_fragment")
     return True
 
 
@@ -405,7 +448,7 @@ class _CollectedTools:
         named = self.sealed_ids.get(call_id)
         if indexed is not None and _matches(indexed.id, call_id):
             if named is not None and named is not indexed:
-                raise _InvalidToolIdentity("Conflicting upstream tool index and id")
+                raise _InvalidToolIdentity("conflicting_index")
             return indexed
         for slot in self.unsealed:
             # A new explicit index can initially share an ID fragment with another explicit index.
@@ -413,48 +456,57 @@ class _CollectedTools:
                 continue
             if _matches(slot.id, call_id):
                 if named is not None:
-                    raise _InvalidToolIdentity("Ambiguous upstream tool id")
+                    raise _InvalidToolIdentity("ambiguous_fragment")
                 named = slot
         if named is not None and index is not None:
             if named.index not in (None, index) or (indexed is not None and named is not indexed):
-                raise _InvalidToolIdentity("Conflicting upstream tool index and id")
+                raise _InvalidToolIdentity("conflicting_index")
         return indexed or named
 
-    def _delta_slot(self, index, call_id):
+    def _delta_slot(self, index, call_id, name):
         slot = self._exact(index, call_id)
         if slot is not None:
             return slot
         if index is None and not call_id:
             if len(self.calls) > 1:
-                raise _InvalidToolIdentity("Ambiguous anonymous tool fragment")
-            return next(iter(self.calls), None)
+                raise _InvalidToolIdentity("ambiguous_fragment")
+            slot = next(iter(self.calls), None)
+            # Another invocation can have the same name. A repeated full
+            # name alone is not an anchor, even across single-row frames.
+            if slot and _matches(slot.name, name) and (slot.confirmed or name in self.declared_names):
+                raise _InvalidToolIdentity("ambiguous_fragment")
+            return slot
         if index is None and any(not s.id.tell() for s in self.calls):
-            raise _InvalidToolIdentity("New tool id without a matching index")
+            raise _InvalidToolIdentity("ambiguous_fragment")
         if not call_id and any(s.index is None for s in self.calls):
-            raise _InvalidToolIdentity("New tool index without a matching id")
+            raise _InvalidToolIdentity("ambiguous_fragment")
         return None
 
     def snapshot_slots(self, rows):
         """Match all old calls before applying any part of the new snapshot."""
-        slots = [self._exact(index, call_id) for index, call_id, _, _ in rows]
+        if len(rows) < len(self.calls):
+            raise _InvalidToolIdentity("missing_calls")
+        # Indexed snapshots confirm their own slot, even when its full ID
+        # equals a sibling's unfinished prefix. Never do this for a delta.
+        slots = [self.by_index.get(index) or self._exact(index, call_id) for index, call_id, _, _ in rows]
         matched = [s for s in slots if s is not None]
         known = set(matched)
         if len(known) != len(matched):
-            raise _InvalidToolIdentity("Duplicate upstream snapshot call")
+            raise _InvalidToolIdentity("conflicting_index")
         available = [(i, row) for i, row in enumerate(rows) if slots[i] is None]
         for old in self.calls:
             if old in known:
                 continue
             i = old.snapshot_row(available)
             if slots[i] is not None:
-                raise _InvalidToolIdentity("Ambiguous upstream snapshot row")
+                raise _InvalidToolIdentity("ambiguous_fragment")
             slots[i] = old
         return slots
 
     def _bind(self, index, slot):
         if slot is None:
             if len(self.calls) >= MAX_TOOL_CALLS:
-                raise ValueError("too many tool calls")
+                raise _InvalidToolIdentity("invalid_shape")
             slot = _CollectedCall()
             self.calls.append(slot)
             self.unsealed.add(slot)
@@ -471,13 +523,13 @@ class _CollectedTools:
                 self._seal(slot, published=True)
         if index is not None:
             if self.by_index.get(index, slot) is not slot:
-                raise _InvalidToolIdentity("Duplicate tool index")
+                raise _InvalidToolIdentity("conflicting_index")
             slot.index = index
             self.by_index[index] = slot
         return slot
 
     def delta(self, index, call_id, name, arguments):
-        slot = self._bind(index, self._delta_slot(index, call_id))
+        slot = self._bind(index, self._delta_slot(index, call_id, name))
         repeated = slot.delta(call_id, name, arguments, self.charge, self.declared_names)
         if repeated or (slot.sealed and call_id):
             self._seal(slot)
@@ -494,7 +546,7 @@ class _CollectedTools:
         if slot.id.tell():
             key = slot.id.getvalue()
             if self.sealed_ids.setdefault(key, slot) is not slot:
-                raise _InvalidToolIdentity("Duplicate upstream tool id")
+                raise _InvalidToolIdentity("duplicate_id")
         slot.sealed = True
         self.unsealed.discard(slot)
 
@@ -542,7 +594,7 @@ class _CollectedTools:
             calls = [slot.result() for _, slot in sorted(ordered.items())]
         ids = [call["id"] for call in calls if call["id"]]
         if len(set(ids)) != len(ids):
-            raise _InvalidToolIdentity("Duplicate upstream tool id")
+            raise _InvalidToolIdentity("duplicate_id")
         return calls
 
 
@@ -645,10 +697,12 @@ class ChatSSEAccumulator:
             raise UpstreamProtocolError("Invalid upstream SSE fields") from None
 
     def _consume_chunk(self, chunk, *, stream):
+        changed = _strip_legacy_call(chunk)
         usage = chunk.get("usage")
         if usage is not None:
             if not isinstance(usage, dict):
                 raise ValueError("usage")
+            changed |= _strip_legacy_call(usage)
             for key in ("prompt_tokens", "completion_tokens", "total_tokens", "input_tokens",
                         "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
                 if key in usage and (type(usage[key]) is not int or usage[key] < 0):
@@ -671,10 +725,11 @@ class ChatSSEAccumulator:
         if len(choices) > 1:
             raise ValueError("unexpected choice count")
         if not choices:
-            return False
+            return changed
         choice = choices[0]
         if not isinstance(choice, dict):
             raise ValueError("choice")
+        changed |= _strip_legacy_call(choice)
         if choice.get("finish_reason") is not None and not isinstance(choice["finish_reason"], str):
             raise ValueError("finish_reason")
         self.saw_choice = True
@@ -684,10 +739,15 @@ class ChatSSEAccumulator:
                 key: chunk[key] for key in ("id", "object", "created", "model", "system_fingerprint", "service_tier")
                 if key in chunk}
         finish = choice.get("finish_reason") or None
+        if finish == "function_call":
+            raise _InvalidToolIdentity("unsupported_function_call")
         if type(choice.get("index", 0)) is not int or choice.get("index", 0) != 0:
             raise ValueError("unexpected choice index")
         message = choice.get("message")
         delta = choice.get("delta", {})
+        # Validate before the post-finish output check, including usage trailers.
+        changed |= _strip_legacy_call(delta)
+        changed |= _strip_legacy_call(message)
         if delta is not None or message is None:
             self._consume_output(delta, snapshot=False)
         if message is not None:
@@ -726,7 +786,9 @@ class ChatSSEAccumulator:
             if not delta and not finish and not usage:
                 return None
             return True
-        return message is not None
+        if changed and not delta and not finish and not usage:
+            return None
+        return changed or message is not None
 
     def stream_terminal(self):
         """Release remaining tool bytes only after caller validation, before [DONE]."""
@@ -745,11 +807,9 @@ class ChatSSEAccumulator:
     def _consume_output(self, output, *, snapshot):
         if not isinstance(output, dict):
             raise ValueError("invalid output")
-        fields = ("content", "reasoning_content", "refusal", "tool_calls", "function_call")
+        fields = ("content", "reasoning_content", "refusal", "tool_calls")
         if self.finish_reason is not None and any(output.get(key) for key in fields):
             raise ValueError("output after finish_reason")
-        if output.get("function_call"):
-            raise _InvalidToolIdentity("Unsupported upstream function_call")
         if output.get("role") not in (None, "assistant"):
             raise ValueError("invalid assistant role")
         additions = {}
@@ -773,41 +833,44 @@ class ChatSSEAccumulator:
         calls = output.get("tool_calls", [])
         if snapshot and calls is None:
             calls = []
-        if not isinstance(calls, list):
-            raise ValueError("tool_calls")
+        if not isinstance(calls, list) or len(calls) > MAX_TOOL_CALLS:
+            raise _InvalidToolIdentity("invalid_shape")
         snapshot_rows = [] if snapshot else None
         frame_ids = {} if len(calls) > 1 else None
-        if snapshot and len(calls) > MAX_TOOL_CALLS:
-            raise ValueError("too many tool calls")
+        frame_indexes = set() if len(calls) > 1 else None
         for tool in calls:
             if not isinstance(tool, dict):
-                raise ValueError("tool")
+                raise _InvalidToolIdentity("invalid_shape")
             index = tool.get("index")
             if "index" in tool and (type(index) is not int or index < 0):
-                raise _InvalidToolIdentity("tool index")
+                raise _InvalidToolIdentity("invalid_shape")
             if tool.get("type") not in (None, "function"):
-                raise _InvalidToolIdentity("tool type")
+                raise _InvalidToolIdentity("invalid_shape")
             function = tool.get("function", {})
             if not isinstance(function, dict):
-                raise ValueError("function")
+                raise _InvalidToolIdentity("invalid_shape")
             call_id, name, args = tool.get("id"), function.get("name"), function.get("arguments")
             if any(v is not None and not isinstance(v, str) for v in (call_id, name)):
-                raise _InvalidToolIdentity("tool identity")
+                raise _InvalidToolIdentity("invalid_shape")
             if args is not None and not isinstance(args, str):
-                raise _InvalidToolArguments("Invalid upstream tool arguments")
+                raise _InvalidToolArguments("invalid_arguments")
             if call_id or name or args:
                 self.saw_output = True
             if not self.retain_tools and not self.collect:
                 args = None
             if frame_ids is not None:
                 if index is None and not call_id:
-                    raise _InvalidToolIdentity("Ambiguous parallel tool call")
+                    raise _InvalidToolIdentity("ambiguous_fragment")
                 if call_id:
-                    # Explicit indexes may share an initial fragment, but an
-                    # unindexed row must not reuse a sibling's ID in either order.
-                    if call_id in frame_ids and (index is None or frame_ids[call_id] is None):
-                        raise _InvalidToolIdentity("Repeated unindexed id in one frame")
+                    # Explicit delta indexes may share an initial fragment,
+                    # but a snapshot or unindexed sibling must have a unique ID.
+                    if call_id in frame_ids and (snapshot or index is None or frame_ids[call_id] is None):
+                        raise _InvalidToolIdentity("duplicate_id")
                     frame_ids[call_id] = index
+                if index is not None:
+                    if index in frame_indexes:
+                        raise _InvalidToolIdentity("conflicting_index")
+                    frame_indexes.add(index)
             if snapshot:
                 snapshot_rows.append((index, call_id, name, args))
             else:
@@ -836,7 +899,8 @@ class ChatSSEAccumulator:
                 raw = {"error": {"type": "upstream_error", "code": self.finish_reason,
                                  "message": "Upstream rejected the response without output"}}
                 raise UpstreamResponseError(502, json.dumps(raw).encode("utf-8"))
-            raise EmptyResponseError(tool_output=bool(self.collected_tools.calls) or self.finish_reason == "tool_calls")
+            raise EmptyResponseError(tool_output=bool(self.collected_tools.calls) or self.finish_reason == "tool_calls",
+                                     truncated=self.finish_reason == "length")
         tools = self.validated_tool_calls() or None
         return {"content": self.content.getvalue() if self.collect else "",
                 "reasoning_content": (self.reasoning.getvalue() or None) if self.collect else None,

@@ -268,6 +268,15 @@ class SSERepairerTests(unittest.TestCase):
         self.assertIn(opener, out[-2])
         self.assertEqual(repairer.seen, 0)
 
+    def test_usage_trailer_preserves_pending_text_before_done(self):
+        opener = DSML_BLOCK[:10]
+        usage = 'data: {"choices":[],"usage":{"completion_tokens":2}}'
+        out, repairer = self.repair_stream([chunk({"content": opener}), usage, "data: [DONE]"])
+        self.assertIn(usage, out)
+        self.assertEqual(out[-1], "data: [DONE]")
+        self.assertEqual(json.loads(out[-2][5:])["choices"][0]["delta"]["content"], opener)
+        self.assertEqual(repairer.converted, 0)
+
     def test_structured_calls_are_flagged(self):
         line = chunk({"tool_calls": [{"index": 0, "id": "call_x", "type": "function",
                                       "function": {"name": "exec_command", "arguments": "{}"}}]})

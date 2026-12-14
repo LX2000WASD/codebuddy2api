@@ -127,6 +127,8 @@
 
 从概览跳转失败明细时，将 `/admin/dashboard` 的 `range.start`、`range.end` 原样传给 `GET /admin/logs?kind=request&status=error&since=…&until=…`。两端均包含，单位为 Unix 秒，允许小数；可只给一端，省略表示该端不额外限制。负数、非有限值、非法数值或起点晚于终点返回 400。时间条件与其他筛选及游标同时生效。汇总保留时间可能长于明细；`cancelled` 不属于 `error`。
 
+生成请求可带 `response_state`：`complete` / `truncated` 属于 `outcome=success`，`failed` / `partial` 属于 `error`，`cancelled` 单列。筛选和聚合仍按 `outcome`。`partial` 表示已观测到向下游发送正文后失败，不按 HTTP 200、首字耗时或用量推断。工具校验失败时 `error_code` 为 `invalid_tool_identity` 或 `invalid_tool_arguments`，可选的 `tool_reason` 是固定原因码；`attempts[]` 中的原因只描述当次尝试。旧明细可能没有状态或细分原因，查询不会修改历史数据。见[流式响应说明](advanced.zh-CN.md)。
+
 ### 4.1 `GET /admin/stats/summary?days=7`
 
 全局窗口汇总，含延迟分位数与 tokens/s。

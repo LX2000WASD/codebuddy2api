@@ -85,7 +85,8 @@ import { downloadFilename } from "../downloads";
 import { t as translate, useDateFormat, useT } from "../i18n";
 import { Fields, eventActionLabel, profileLabel } from "../values";
 import { popoverHost, usePopover } from "../popover";
-import { Outcome, useLogDetail } from "./Logs";
+import { Outcome, ToolFailure, toolErrorCode } from "../requestDiagnostics";
+import { useLogDetail } from "./Logs";
 import s from "./Credentials.module.scss";
 
 function expiry(value: unknown, format: (date: Date) => string) {
@@ -813,19 +814,28 @@ function HealthHistory({ id }: { id: string }) {
               const request = item.kind === "request";
               const heading = `${listId}-${index}`;
               const action = request ? "cred.history.request" : eventActionLabel(item.action);
+              const tool = item.outcome === "error" ? toolErrorCode(item.errorCode) : null;
               return (
                 <li key={`${item.kind}:${item.id}`}>
                   <div className={s.entryTitle} id={heading}>
                     <strong>{t(action ?? "cred.history.event")}</strong>
-                    <Outcome value={item.outcome ?? t("cred.history.noOutcome")} />
+                    <Outcome
+                      value={item.outcome ?? t("cred.history.noOutcome")}
+                      state={item.responseState}
+                      tool={tool}
+                    />
                     <time dateTime={item.at.toISOString()}>{dateTime(item.at)}</time>
                   </div>
                   {item.model && <span className={s.entryModel}>{item.model}</span>}
-                  {(item.cause || item.outcome === "error") && (
+                  {tool ? (
+                    <strong>
+                      <ToolFailure code={tool} reason={item.toolReason} />
+                    </strong>
+                  ) : item.cause || item.outcome === "error" ? (
                     <strong>{healthCauseLabel(item.cause)}</strong>
-                  )}
+                  ) : null}
                   {item.status !== null && <span>HTTP {item.status}</span>}
-                  {item.upstreamCode && (
+                  {item.upstreamCode && item.upstreamCode !== tool && (
                     <span>{t("cred.history.upstream", { code: item.upstreamCode })}</span>
                   )}
                   {item.retryAfter !== null && (

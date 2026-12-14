@@ -450,6 +450,76 @@ describe("log detail request lifetime", () => {
   });
 });
 
+describe("request delivery state", () => {
+  it("distinguishes a length limit, cancellation and failure without inspecting earlier attempts", () => {
+    const recovered = { stage: "upstream_sse", code: "invalid_tool_arguments" };
+    vi.mocked(useResource).mockReturnValue({
+      data: {
+        items: [
+          { id: "ok", outcome: "success", response_state: "complete", attempts: [recovered] },
+          { id: "limit", outcome: "success", response_state: "truncated" },
+          { id: "cancel", outcome: "cancelled", response_state: "cancelled" },
+          { id: "failed", outcome: "error", response_state: "failed", error_code: "invalid_sse" },
+          { id: "partial", outcome: "error", response_state: "partial", error_code: "invalid_sse" },
+          {
+            id: "tool",
+            outcome: "error",
+            response_state: "partial",
+            status_code: 200,
+            error_code: "invalid_tool_identity",
+            tool_reason: "conflicting_index",
+          },
+        ],
+        has_more: false,
+        next_cursor: null,
+      },
+      loading: false,
+      refreshing: false,
+      error: null,
+      reload: vi.fn(),
+    });
+    render(<Logs />);
+    const row = (id: string) => within(screen.getByText(id).closest("tr")!);
+    expect(row("ok").getByText("完整成功").getAttribute("data-tone")).toBe("good");
+    expect(row("ok").queryByText(/工具/)).toBeNull();
+    expect(row("limit").getByText("达到长度上限，正常截断").getAttribute("data-tone")).toBe("warn");
+    expect(row("cancel").getByText("取消")).toBeTruthy();
+    expect(row("failed").getByText("失败")).toBeTruthy();
+    expect(row("partial").getByText("正文已输出，随后失败")).toBeTruthy();
+    expect(row("partial").queryByText(/工具/)).toBeNull();
+    expect(row("tool").getByText("正文已输出，工具调用校验失败").getAttribute("data-tone")).toBe(
+      "bad",
+    );
+    expect(row("tool").getByText("工具调用索引冲突")).toBeTruthy();
+    expect(row("tool").getByText("invalid_tool_identity")).toBeTruthy();
+  });
+
+  it("does not infer text or a specific defect from a historical HTTP 200 and token usage", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: {
+        id: "request-a",
+        outcome: "error",
+        streaming: true,
+        status_code: 200,
+        first_token_ms: 10,
+        output_tokens: 80,
+        reasoning_tokens: 10,
+        error_code: "invalid_tool_identity",
+        attempts: [{ stage: "upstream_sse", code: "invalid_tool_identity" }],
+      },
+    });
+    render(<Logs />);
+    open();
+    const result = within(screen.getByRole("region", { name: "请求结果" }));
+    expect(await result.findByText("工具调用校验失败")).toBeTruthy();
+    expect(result.getByText("工具调用标识无效，具体原因不详")).toBeTruthy();
+    expect(result.getByText("invalid_tool_identity")).toBeTruthy();
+    expect(result.getByText(/HTTP 200 仅表示已开流/)).toBeTruthy();
+    expect(result.getByText(/请勿执行/)).toBeTruthy();
+    expect(result.queryByText(/正文已输出|缺少|冲突/)).toBeNull();
+  });
+});
+
 describe("request trace timeline", () => {
   // The shape the backend stores: attempts in the order they happened, each with the
   // stage, the dial it belongs to and (only sometimes) a duration.
@@ -665,7 +735,7 @@ describe("gateway web tool calls", () => {
     open();
     await act(async () => {});
     const dialog = within(screen.getByRole("dialog"));
-    expect(dialog.getByText("尝试 1")).toBeTruthy();
+    expect(dialog.getByText("阶段 1")).toBeTruthy();
     expect(dialog.queryByRole("group", { name: "联网工具汇总" })).toBeNull();
     expect(dialog.queryByText(/统计可能不完整/)).toBeNull();
   });

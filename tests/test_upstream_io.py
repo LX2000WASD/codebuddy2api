@@ -200,6 +200,84 @@ class AccumulatorTests(unittest.TestCase):
                       event({"content": "ok"}, "stop"))
         self.assertEqual(result["content"], "ok")
 
+    def test_length_terminal_with_empty_legacy_envelope_preserves_body_and_usage(self):
+        chunks = [event({"content": part, "function_call": None}) for part in ("这", "是", "正文")]
+        usage = {"completion_tokens": 25, "total_tokens": 48}
+        chunks.append(event({"role": "assistant", "content": "", "reasoning_content": "",
+                             "tool_calls": [], "function_call": {"name": "", "arguments": ""}},
+                            "length", usage=usage))
+        collected = feed(ChatSSEAccumulator(), *chunks)
+        self.assertEqual((collected["content"], collected["finish_reason"], collected["usage"]),
+                         ("这是正文", "length", usage))
+        live = ChatSSEAccumulator(collect=False, retain_tools=True)
+        replay = ChatSSEAccumulator()
+        for chunk in chunks:
+            wire = live.feed_line("data: " + json.dumps(chunk), stream=True)
+            self.assertNotIn("function_call", wire)
+            replay.feed_line(wire)
+        live.feed_line("data: [DONE]", stream=True)
+        self.assertIsNone(live.result()["tool_calls"])
+        self.assertIsNone(live.stream_terminal())
+        self.assertEqual(replay.result(), collected)
+
+    def test_empty_legacy_calls_are_stripped_from_text_snapshots_and_usage(self):
+        for decoration in (None, "", {}, {"name": None}, {"arguments": ""},
+                           {"name": "", "arguments": ""}, {"name": "", "arguments": None}):
+            with self.subTest(decoration=decoration):
+                legacy = {"function_call": decoration}
+                chunks = [event(legacy), event({"content": "答", **legacy}),
+                          snapshot(content="答案", **legacy), event(legacy, "length"),
+                          event(legacy, usage={"total_tokens": 48}),
+                          {"choices": [], "usage": {"total_tokens": 48}, **legacy}]
+                collected = feed(ChatSSEAccumulator(), *chunks)
+                self.assertEqual((collected["content"], collected["finish_reason"]), ("答案", "length"))
+                self.assertIsNone(collected["tool_calls"])
+                live = ChatSSEAccumulator(collect=False, retain_tools=True)
+                replay = ChatSSEAccumulator()
+                for chunk in chunks:
+                    wire = live.feed_line("data: " + json.dumps(chunk), stream=True)
+                    if wire is not None:
+                        self.assertNotIn("function_call", wire)
+                        replay.feed_line(wire)
+                self.assertFalse(live.filter_detector.has_tools)
+                self.assertIsNone(live.result()["tool_calls"])
+                self.assertEqual(replay.result(), collected)
+
+    def test_legacy_decorations_cannot_fake_output_or_a_tool_finish(self):
+        for finish in ("stop", "length", "tool_calls"):
+            with self.subTest(finish=finish):
+                tracker = ChatSSEAccumulator(collect=False, retain_tools=True)
+                empty = event({"function_call": {"name": "", "arguments": ""}})
+                self.assertIsNone(tracker.feed_line("data: " + json.dumps(empty), stream=True))
+                with self.assertRaises(upstream_io.EmptyResponseError) as caught:
+                    feed(tracker, event(finish=finish))
+                expected = "missing_calls" if finish == "tool_calls" else None
+                self.assertEqual(getattr(caught.exception, "tool_reason", None), expected)
+        with self.assertRaises(upstream_io.EmptyResponseError) as caught:
+            feed(ChatSSEAccumulator(), event({"tool_calls": [{"index": 0, "type": "function"}]}, "length"))
+        self.assertEqual((caught.exception.code, caught.exception.tool_reason),
+                         ("invalid_tool_identity", "truncated_call"))
+        self.assertEqual(json.loads(caught.exception.raw)["error"]["code"], "empty_response")
+
+    def test_real_or_malformed_legacy_calls_are_never_silently_discarded(self):
+        with self.assertRaises(upstream_io.UpstreamProtocolError) as caught:
+            feed(ChatSSEAccumulator(), event({"content": "visible", "function_call": {}}, "function_call"))
+        self.assertEqual(caught.exception.tool_reason, "unsupported_function_call")
+        for call in (False, 0, [], " ", "lookup", {"name": "lookup"}, {"arguments": "{}"},
+                     {"name": "", "arguments": " "}, {"other": ""}, {"name": []}, {"arguments": False}):
+            legacy = {"function_call": call}
+            for tail in (event(legacy, "stop"), snapshot(content="visible", **legacy),
+                         event(legacy, usage={"total_tokens": 1})):
+                for stream in (False, True):
+                    with self.subTest(stream=stream, tail=tail):
+                        tracker = ChatSSEAccumulator(collect=not stream, retain_tools=True)
+                        first = event({"content": "visible"}, "stop" if "usage" in tail else None)
+                        tracker.feed_line("data: " + json.dumps(first), stream=stream)
+                        with self.assertRaises(upstream_io.UpstreamProtocolError) as caught:
+                            tracker.feed_line("data: " + json.dumps(tail), stream=stream)
+                        self.assertEqual((caught.exception.code, caught.exception.tool_reason),
+                                         ("invalid_tool_identity", "unsupported_function_call"))
+
     def test_explicit_rejection_without_text_is_structured_error(self):
         for finish in ("content_filter", "refusal"):
             for collect in (True, False):
@@ -325,6 +403,86 @@ class CollectedMessageTests(unittest.TestCase):
         first = event({"tool_calls": [tool("call_a", "first", index=0), tool("call_b", "second", index=1)]})
         with self.assertRaises(httpx.RemoteProtocolError):
             feed(ChatSSEAccumulator(), first, event({"tool_calls": [tool("call_b", arguments="{}", index=0)]}))
+
+    def test_complete_snapshot_can_confirm_late_identity_but_never_publish_the_close_early(self):
+        complete = tool("call_A", "lookup", '{"x":1}', type="function")
+        other = tool("call_AB", "lookup", '{"x":2}', type="function")
+        cases = [
+            ([tool(name="look", arguments='{"x":')], [{**complete, "index": 4}], [complete]),
+            ([tool(name="lookup", arguments='{"x":', index=4)], [complete], [complete]),
+            ([tool("call_", "look", '{"x":', index=0), tool("call_A", "look", '{"x":', index=1)],
+             [{**other, "index": 1}, {**complete, "index": 0}], [complete, other]),
+            ([tool("call_A", "lookup", '{"x":')], [{**complete, "index": 4}], [complete]),
+        ]
+        for first, rows, expected in cases:
+            with self.subTest(first=first):
+                frames = [event({"tool_calls": first}),
+                          snapshot(tool_calls=rows, function_call={"name": "", "arguments": ""}),
+                          event({"function_call": {}}, "tool_calls")]
+                collected = feed(ChatSSEAccumulator(declared_names={"lookup"}), *frames)
+                self.assertEqual(collected["tool_calls"], expected)
+                live = ChatSSEAccumulator(collect=False, retain_tools=True, declared_names={"lookup"})
+                replay = ChatSSEAccumulator()
+                for frame in frames:
+                    wire = live.feed_line("data: " + json.dumps(frame), stream=True)
+                    if wire is not None:
+                        self.assertNotIn("function_call", wire)
+                        delta = json.loads(wire[5:])["choices"][0]["delta"]
+                        for call in delta.get("tool_calls", []):
+                            self.assertNotIn("}", call["function"]["arguments"])
+                        replay.feed_line(wire)
+                self.assertEqual(live.result()["tool_calls"], expected)
+                terminal = live.stream_terminal()
+                self.assertNotIn("function_call", terminal)
+                replay.feed_line(terminal)
+                self.assertEqual(replay.result(), collected)
+
+    def test_late_explicit_index_preserves_published_position_and_identity(self):
+        tracker = ChatSSEAccumulator(collect=False, retain_tools=True, declared_names={"lookup"})
+        replay = ChatSSEAccumulator()
+        for row in (tool("a", "lookup", '{"x":'), tool("a", arguments="1", index=4)):
+            wire = tracker.feed_line("data: " + json.dumps(event({"tool_calls": [row]})), stream=True)
+            call, = json.loads(wire[5:])["choices"][0]["delta"]["tool_calls"]
+            self.assertEqual(call["index"], 0)
+            replay.feed_line(wire)
+        changed = snapshot(tool_calls=[tool("ab", "lookup", '{"x":1}', index=4)])
+        with self.assertRaises(upstream_io.UpstreamProtocolError) as caught:
+            tracker.feed_line("data: " + json.dumps(changed), stream=True)
+        self.assertEqual(caught.exception.tool_reason, "conflicting_id")
+        self.assertEqual(replay.validated_tool_calls(), [tool("a", "lookup", '{"x":1', type="function")])
+
+    def test_ambiguous_or_conflicting_tool_evidence_has_a_safe_reason(self):
+        first = event({"tool_calls": [tool("a", "lookup", "{", index=0)]})
+        no_id = event({"tool_calls": [tool(name="lookup", arguments="{", index=0)]})
+        complete = tool("a", "lookup", "{}", index=0)
+        cases = [
+            ([first, snapshot(tool_calls=[])], "missing_calls"),
+            ([first, snapshot(tool_calls=[tool(name="lookup", arguments="{}", index=0)])], "missing_id"),
+            ([first, snapshot(tool_calls=[tool("a", arguments="{}", index=0)])], "missing_name"),
+            ([first, snapshot(tool_calls=[{**complete, "id": "b"}])], "conflicting_id"),
+            ([first, snapshot(tool_calls=[tool("a", "other", "{}", index=0)])], "conflicting_name"),
+            ([first, snapshot(tool_calls=[{**complete, "index": 1}])], "conflicting_index"),
+            ([first, snapshot(tool_calls=[tool("a", "lookup", "[]", index=0)])], "conflicting_arguments"),
+            ([first, event({"tool_calls": [tool(name="lookup", arguments="}")]})], "ambiguous_fragment"),
+            ([no_id, event({"tool_calls": [tool("a", "lookup", "}")]})], "ambiguous_fragment"),
+            ([no_id, snapshot(tool_calls=[tool("a", "lookup", "{}"), tool("b", "lookup", "{}")])],
+             "ambiguous_fragment"),
+            ([event({"tool_calls": [complete, {**complete, "index": 1}]})], "duplicate_id"),
+            ([event({"tool_calls": [complete, {**complete, "id": "b"}]})], "conflicting_index"),
+            ([event({"tool_calls": [tool("a", index=True)]})], "invalid_shape"),
+            ([event({"tool_calls": [tool("a", "lookup", [])]})], "invalid_arguments"),
+        ]
+        for frames, reason in cases:
+            for stream in (False, True):
+                with self.subTest(frames=frames, stream=stream):
+                    tracker = ChatSSEAccumulator(collect=not stream, retain_tools=True, declared_names={"lookup"})
+                    with self.assertRaises(upstream_io.UpstreamProtocolError) as caught:
+                        for frame in frames:
+                            tracker.feed_line("data: " + json.dumps(frame), stream=stream)
+                        tracker.feed_line("data: [DONE]", stream=stream)
+                        tracker.result()
+                    code = "invalid_tool_arguments" if reason.endswith("arguments") else "invalid_tool_identity"
+                    self.assertEqual((caught.exception.code, caught.exception.tool_reason), (code, reason))
 
     def test_snapshot_filter_text_is_checked_once(self):
         refusal = "抱歉，系统检测到您当前输入的信息存在敏感内容，我无法响应您的请求，请检查后重新输入"

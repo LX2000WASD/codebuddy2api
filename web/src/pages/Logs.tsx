@@ -42,6 +42,7 @@ import {
   type TableColumn,
   type TableSort,
 } from "../ui";
+import { Outcome, ToolFailure, toolErrorCode } from "../requestDiagnostics";
 import { RequestTrace } from "../traceView";
 import { Fields, eventActionLabel, eventKindLabel, profiles, webToolLabel } from "../values";
 import { serverToolSummary } from "../serverTools";
@@ -398,14 +399,6 @@ function LogFilters({
   );
 }
 
-export function Outcome({ value }: { value: unknown }) {
-  const t = useT();
-  if (value === "success") return <Badge tone="good">{t("logs.outcome.success")}</Badge>;
-  if (value === "error") return <Badge tone="bad">{t("logs.outcome.error")}</Badge>;
-  if (value === "warning") return <Badge tone="warn">{t("logs.outcome.warning")}</Badge>;
-  return <Badge>{value === "cancelled" ? t("logs.outcome.cancelled") : text(value)}</Badge>;
-}
-
 function ServerToolSummary({ attempts }: { attempts: RecordValue[] }) {
   const t = useT();
   const summary = serverToolSummary(attempts);
@@ -439,6 +432,13 @@ function duration(ms: unknown) {
   return number(ms) === null ? "—" : `${metric(ms)} ms`;
 }
 
+const resultFields: Record<string, true> = {
+  attempts: true,
+  response_state: true,
+  error_code: true,
+  tool_reason: true,
+};
+
 function RequestDetail({
   item,
   loading,
@@ -454,6 +454,11 @@ function RequestDetail({
 }) {
   const t = useT();
   const [showFields, setShowFields] = useState(false);
+  const tool = item.outcome === "error" ? toolErrorCode(item.error_code) : null;
+  const streamError =
+    item.outcome === "error" &&
+    item.status_code === 200 &&
+    (item.streaming === true || item.response_state === "partial");
   const attempts = useMemo(
     () => (Array.isArray(item.attempts) ? list(item.attempts) : []),
     [item.attempts],
@@ -462,17 +467,25 @@ function RequestDetail({
     <>
       <section className={s.result} aria-label={t("logs.result")}>
         <Cluster gap="3">
-          <Outcome value={item.outcome} />
-          {item.status_code != null && <span>HTTP {text(item.status_code)}</span>}
+          <Outcome value={item.outcome} state={item.response_state} tool={tool} />
+          {!streamError && item.status_code != null && <span>HTTP {text(item.status_code)}</span>}
           <span>
             {t("logs.col.duration")} <strong>{duration(item.duration_ms)}</strong>
           </span>
         </Cluster>
-        {typeof item.error_code === "string" && item.error_code && (
+        {streamError && <span>{t("logs.response.opened")}</span>}
+        {tool ? (
+          <>
+            <div className={s.errorCode}>
+              <ToolFailure code={tool} reason={item.tool_reason} detailed />
+            </div>
+            <span>{t("logs.response.discard")}</span>
+          </>
+        ) : typeof item.error_code === "string" && item.error_code ? (
           <div className={s.errorCode}>
             {t("logs.errorCode")} <code>{item.error_code}</code>
           </div>
-        )}
+        ) : null}
         <dl className={s.identity}>
           <dt>{t("logs.requestId")}</dt>
           <dd>
@@ -531,7 +544,7 @@ function RequestDetail({
             {showFields && (
               <Fields
                 data={Object.fromEntries(
-                  Object.entries(item).filter(([key]) => key !== "attempts"),
+                  Object.entries(item).filter(([key]) => !Object.hasOwn(resultFields, key)),
                 )}
               />
             )}
@@ -623,13 +636,23 @@ const LogTable = memo(function LogTable({
       header: t("logs.col.status"),
       cell: ({ item }) => {
         const outcome = kind === "request" ? item.outcome : object(item.details ?? {}).outcome;
+        const tool =
+          kind === "request" && outcome === "error" ? toolErrorCode(item.error_code) : null;
         return (
           <>
             <span className={s.status}>
-              <Outcome value={outcome ?? item.level ?? item.status} />
+              <Outcome
+                value={outcome ?? item.level ?? item.status}
+                state={kind === "request" ? item.response_state : undefined}
+                tool={tool}
+              />
               {item.status_code != null && <span>HTTP {text(item.status_code)}</span>}
             </span>
-            {item.error_code ? (
+            {tool ? (
+              <span className={s.toolIssue}>
+                <ToolFailure code={tool} reason={item.tool_reason} />
+              </span>
+            ) : item.error_code ? (
               <code className={s.secondary} title={text(item.error_code)}>
                 {text(item.error_code)}
               </code>

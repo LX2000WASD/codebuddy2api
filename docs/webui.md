@@ -85,6 +85,8 @@ The time filter from Overview displays in local time. Remove it to investigate o
 
 Filter requests by key and inspect failed attempts. The key column shows the current name when available, `<id> (deleted)` after deletion, and `— (pre-upgrade)` for old records. Closing details or switching log type cancels pending detail loads. Clearing details keeps historical statistics.
 
+For a stream, **HTTP 200 only means that the stream opened**. The request result and account timeline distinguish a complete answer, a length limit and a failure after text was sent. A length limit alone is not a failure; a later error is. Open the request to see the failing attempt and tool validation reason. Never execute an unvalidated tool call. For older requests the UI can recover a tool error category from the last attempt, but cannot infer whether text was sent.
+
 The URL restores the log type and filters, starting on page one. Check for client IPs, key IDs and search terms before sharing a link. On phones, sort once above the list rather than inside each card.
 
 Clearing **all logs and statistics** is irreversible. Enter the confirmation text shown in the dialog and re-enter the current management password. This does not delete credentials, API keys or gateway settings.

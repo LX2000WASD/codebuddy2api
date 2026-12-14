@@ -15,7 +15,7 @@ function ProbeText() {
   return (
     <>
       <span data-testid="probe">{t("nav.overview")}</span>
-      <span data-testid="interp">{t("logs.attemptN", { n: 3 })}</span>
+      <span data-testid="interp">{t("logs.trace.stageN", { n: 3 })}</span>
     </>
   );
 }
@@ -34,7 +34,7 @@ describe("i18n", () => {
     expect(screen.getByTestId("probe").textContent).toBe("Overview");
     act(() => chooseLanguage("zh"));
     expect(screen.getByTestId("probe").textContent).toBe("概览");
-    expect(screen.getByTestId("interp").textContent).toBe("尝试 3");
+    expect(screen.getByTestId("interp").textContent).toBe("阶段 3");
     expect(localStorage.getItem("codebuddy2api.lang")).toBe("zh");
     act(() => chooseLanguage("en"));
     expect(screen.getByTestId("probe").textContent).toBe("Overview");

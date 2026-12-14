@@ -186,7 +186,8 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
                     listener.cancel()
                 await asyncio.gather(listener, return_exceptions=True)
         await asyncio.wait_for(self.invoke(app, receiver=receive, sender=send), timeout=2)
-        self.assertEqual(self.only_record()["outcome"], "cancelled")
+        record = self.only_record()
+        self.assertEqual((record["outcome"], record["response_state"]), ("cancelled", "cancelled"))
 
     async def test_first_effective_output_not_role_or_usage(self):
         async def app(scope, receive, send):
@@ -212,7 +213,51 @@ class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["status_code"], 200)
         self.assertEqual(record["outcome"], "error")
         self.assertEqual(record["error_code"], "upstream_timeout")
+        self.assertEqual(record["response_state"], "partial")
         self.assertNotIn("sk-secret", json.dumps(record))
+
+    async def test_terminal_failure_survives_generic_wire_and_attempt_overflow(self):
+        async def app(scope, receive, send):
+            await send({"type": "http.response.start", "status": 200,
+                        "headers": [(b"content-type", b"text/event-stream")]})
+            for _ in range(32):
+                observe_attempt("upstream_attempt")
+            observe_attempt("upstream_sse", code="invalid_tool_arguments", tool_reason="invalid_arguments")
+            observe_failure("invalid_tool_arguments", tool_reason="invalid_arguments")
+            await send({"type": "http.response.body", "body": (
+                b'event: error\ndata: {"type":"error","error":{"type":"api_error","code":502}}\n\n')})
+        await self.invoke(app, path="/v1/messages")
+        record = self.only_record()
+        self.assertEqual(record["attempts"][-1]["stage"], "attempts_truncated")
+        self.assertEqual((record["error_code"], record["tool_reason"], record["response_state"]),
+                         ("invalid_tool_arguments", "invalid_arguments", "failed"))
+
+    async def test_recovery_does_not_transfer_a_tool_diagnosis_to_a_later_failure(self):
+        async def work():
+            seq = observe_failure("invalid_tool_identity", tool_reason="missing_id")
+            observe_recovery(seq)
+            observe_failure("upstream_timeout")
+        record = await self.invoke_ok(work)
+        self.assertEqual((record["error_code"], record["response_state"]), ("upstream_timeout", "failed"))
+        self.assertIsNone(record.get("tool_reason"))
+
+    async def test_responses_incomplete_requires_explicit_length_and_no_error(self):
+        for details, failure, expected in (
+                ({"reason": "max_output_tokens"}, None, ("success", "truncated")),
+                ({"reason": "content_filter"}, None, ("error", "partial")),
+                (None, None, ("error", "partial")),
+                ({"reason": "max_output_tokens"}, {"code": "rate_limited"}, ("error", "partial"))):
+            with self.subTest(details=details, failure=failure):
+                self.store.clear("all")
+                event = {"type": "response.incomplete", "response": {
+                    "status": "incomplete", "incomplete_details": details, "error": failure}}
+                await self.stream([b'data: {"type":"response.output_text.delta","delta":"visible"}\n\n',
+                                   b'event: response.incomplete\ndata: ' + json.dumps(event).encode() + b'\n\n'],
+                                  "/v1/responses")
+                record = self.only_record()
+                self.assertEqual((record["outcome"], record["response_state"]), expected)
+                if failure:
+                    self.assertEqual(record["error_code"], "rate_limited")
 
     async def test_http200_sse_without_terminal_is_error(self):
         await self.stream([b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'])

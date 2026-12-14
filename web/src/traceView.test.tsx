@@ -178,6 +178,7 @@ describe("deriveTrace", () => {
       // terminal failures
       upstream_http_error: "failed",
       upstream_error: "failed",
+      upstream_sse: "failed",
       upstream_sse_error: "failed",
       upstream_circuit_open: "failed",
       transport: "failed", // :4224, the dial never opened
@@ -306,6 +307,36 @@ describe("RequestTrace", () => {
     expect(circuit.textContent).toContain("等待 30 秒");
   });
 
+  it("shows stream validation codes once, translating only recognized tool reasons", async () => {
+    const { container } = render(
+      <RequestTrace
+        attempts={[
+          {
+            stage: "upstream_sse",
+            code: "invalid_tool_arguments",
+            tool_reason: "conflicting_arguments",
+            attempt_id: "final-dial",
+          },
+          { stage: "upstream_sse", code: "invalid_tool_identity", tool_reason: "private-name" },
+        ]}
+      />,
+    );
+    const [args, identity] = steps(container);
+    expect(args.getAttribute("data-trace-tone")).toBe("failed");
+    expect(args.textContent).toContain("上游流式响应出错");
+    expect(args.textContent).toContain("工具调用参数冲突");
+    expect(args.textContent).toContain("conflicting_arguments");
+    expect(identity.textContent).toContain("invalid_tool_identity");
+    expect(identity.textContent).toContain("工具调用标识无效，具体原因不详");
+    fireEvent.click(screen.getByText("阶段 1"));
+    expect(await screen.findByText("final-dial")).toBeTruthy();
+    expect(args.textContent?.match(/invalid_tool_arguments/g)).toHaveLength(1);
+    expect(args.textContent?.match(/conflicting_arguments/g)).toHaveLength(1);
+    fireEvent.click(screen.getByText("查看原始 attempts 数据"));
+    expect(await screen.findByText(/"tool_reason": "conflicting_arguments"/)).toBeTruthy();
+    expect(container.textContent).not.toContain("private-name");
+  });
+
   it("scales each bar against the request total", () => {
     const { container } = render(<RequestTrace attempts={recovered} requestMs={640} />);
     const widths = steps(container).map(
@@ -385,7 +416,7 @@ describe("RequestTrace", () => {
     expect(steps(container)[0].getAttribute("data-trace-tone")).toBe("failed");
     expect(screen.getByText("联网搜索")).toBeTruthy();
     expect(screen.getByText("quota exhausted")).toBeTruthy();
-    fireEvent.click(screen.getByText("尝试 1"));
+    fireEvent.click(screen.getByText("阶段 1"));
     expect(await screen.findByText("attempt-9")).toBeTruthy();
     fireEvent.click(screen.getByText("查看原始 attempts 数据"));
     expect((await screen.findByText(/"attempt_id": "attempt-9"/)).tagName).toBe("PRE");

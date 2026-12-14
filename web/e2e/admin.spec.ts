@@ -474,6 +474,78 @@ test("overview failure drill-down keeps the exact server window across refresh",
   await expect(page.getByRole("button", { name: "查看详情" })).toBeVisible();
 });
 
+test.describe("stream diagnostics", () => {
+  test.use({ viewport: { width: 375, height: 840 }, locale: "en-US" });
+  test("explains a tool validation failure after text on a narrow screen", async ({ page }) => {
+    await mockAPI(page);
+    const failure = { code: "invalid_tool_identity", tool_reason: "ambiguous_fragment" };
+    const item = {
+      ...request,
+      outcome: "error",
+      streaming: true,
+      response_state: "partial",
+      error_code: failure.code,
+      tool_reason: failure.tool_reason,
+      attempts: [
+        { stage: "upstream_attempt" },
+        { stage: "upstream_http", status_code: 200 },
+        { stage: "upstream_sse", ...failure },
+      ],
+    };
+    await page.route("**/admin/logs?**", (route) =>
+      route.fulfill({ json: { items: [item], has_more: false } }),
+    );
+    await page.route("**/admin/logs/mock-request", (route) => route.fulfill({ json: item }));
+    await page.route("**/admin/credentials/mock-account/health-history", (route) =>
+      route.fulfill({
+        json: {
+          items: [
+            {
+              id: item.id,
+              kind: "request",
+              started_at: item.started_at,
+              outcome: item.outcome,
+              status_code: item.status_code,
+              response_state: item.response_state,
+              error_code: item.error_code,
+              tool_reason: item.tool_reason,
+            },
+          ],
+        },
+      }),
+    );
+    await page.goto("/dashboard/requests?status=error");
+    const verdict = "Text sent; tool call validation failed";
+    const reason = "Could not match a fragment to a single tool call";
+    await expect(page.getByRole("button", { name: "Failed", exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByText(verdict)).toBeVisible();
+    await expect(page.getByText(reason)).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
+      true,
+    );
+    await page.getByRole("button", { name: "Details", exact: true }).click();
+    const result = page.getByRole("region", { name: "Request result" });
+    await expect(result).toContainText(verdict);
+    await expect(result).toContainText("HTTP 200 only means the stream started");
+    await expect(result).toContainText("Do not execute tool calls");
+    await expect(result).toContainText(failure.code);
+    await expect(result).toContainText(failure.tool_reason);
+    const stage = page.locator('[data-trace-stage="upstream_sse"]');
+    await expect(stage).toHaveAttribute("data-trace-tone", "failed");
+    await expect(stage).toContainText(reason);
+    await result.getByRole("link", { name: "View upstream accounts" }).click();
+    await expect(page).toHaveURL(/\/dashboard\/routing\?section=credentials$/);
+    await page.getByRole("button", { name: "Details", exact: true }).click();
+    const history = page.getByRole("list", { name: "Health timeline" });
+    await expect(history).toContainText(verdict);
+    await expect(history).toContainText(reason);
+    expect(await history.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  });
+});
+
 test("log tabs, cursor, details and guarded destructive clear", async ({ page }) => {
   const mock = await mockAPI(page);
   await page.goto("/dashboard/logs");

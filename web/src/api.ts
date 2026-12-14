@@ -647,6 +647,11 @@ function healthHistoryResponse(value: unknown) {
       at,
       outcome:
         outcome === "success" || outcome === "error" || outcome === "cancelled" ? outcome : null,
+      responseState:
+        kind === "request" && typeof row.response_state === "string" ? row.response_state : null,
+      errorCode: kind === "request" && typeof row.error_code === "string" ? row.error_code : null,
+      toolReason:
+        kind === "request" && typeof row.tool_reason === "string" ? row.tool_reason : null,
       action: typeof row.action === "string" ? row.action : null,
       model: typeof row.model === "string" ? row.model : null,
       status: number(row.status_code),

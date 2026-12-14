@@ -404,6 +404,157 @@ class AuditStoreTests(unittest.TestCase):
         self.store.clear("details")
         self.assertEqual(self.store.event("admin", "credential_upload", {"event_id": "evt1"})["reason"], "duplicate")
 
+    def test_partial_tool_failure_belongs_only_to_the_final_account(self):
+        failure = {"stage": "upstream_sse", "code": "invalid_tool_identity", "tool_reason": "conflicting_id"}
+        record = self.record(credential="b", streaming=True, outcome="error", response_state="partial",
+                             error_code=failure["code"], tool_reason=failure["tool_reason"], attempts=[
+            {"stage": "upstream_error", "credential": "b", "code": "rate_limit", "status_code": 429},
+            {"stage": "upstream_error", "credential": "a", "code": "channel", "status_code": 403},
+            {"stage": "upstream_attempt", "credential": "b"},
+            {"stage": "upstream_http", "status_code": 200}, failure])
+        self.store.record_request(record)
+        with closing(sqlite3.connect(self.path)) as db:
+            stored = json.loads(db.execute("SELECT payload FROM requests").fetchone()[0])
+        self.assertEqual(stored["attempts"][-1], failure)
+        self.assertEqual(stored["tool_reason"], "conflicting_id")
+        self.assertEqual(stored["response_state"], "partial")
+        self.assertEqual(self.store.get_request("r1"), stored)
+        self.assertEqual(self.store.list_records()["items"], [stored])
+        base = {"id": "r1", "started_at": record["started_at"], "model": "test-model",
+                "kind": "request", "outcome": "error"}
+        self.assertEqual(self.store.credential_health_history("b")["items"], [
+            {**base, "status_code": 200, "response_state": "partial",
+             "error_code": "invalid_tool_identity", "tool_reason": "conflicting_id"}])
+        self.assertEqual(self.store.credential_health_history("a")["items"], [
+            {**base, "status_code": 403, "cause": "channel"}])
+
+    def test_response_metadata_rejects_freeform_and_non_string_values(self):
+        private = "private.lookup"
+        for index, value in enumerate((private, ["missing_id"], {"name": private})):
+            self.store.record_request(self.record(
+                f"bad-{index}", outcome="error", credential="a", response_state=value,
+                error_code="invalid_tool_arguments", tool_reason=value, tool_name=private, tool_id=private,
+                attempts=[{"stage": "tool_args_exhausted", "code": "invalid_tool_arguments",
+                           "tool_reason": value, "name": private, "id": private, "arguments": private,
+                           "upstream_msg": private, "upstream_body": private}]))
+        with closing(sqlite3.connect(self.path)) as db:
+            for (raw,) in db.execute("SELECT payload FROM requests"):
+                self.assertNotIn(private, raw)
+                self.assertNotIn("tool_reason", raw)
+                self.assertNotIn("response_state", raw)
+            # Old/imported JSON bypasses the ingestion checks.
+            db.execute("UPDATE requests SET payload=json_set(payload,'$.response_state',?,"
+                       "'$.tool_reason',?,'$.attempts[0].tool_reason',?)", (private, private, private))
+            db.commit()
+        for row in self.store.list_records()["items"]:
+            self.assertEqual(row, self.store.get_request(row["id"]))
+            self.assertNotIn(private, json.dumps(row))
+        self.assertNotIn(private, json.dumps(self.store.credential_health_history("a")))
+
+    def test_legacy_tool_error_is_projected_from_terminal_evidence_without_rewriting_json(self):
+        start = [{"stage": "upstream_attempt", "credential": "a", "attempt_id": "last"},
+                 {"stage": "upstream_http", "status_code": 200}]
+        identity = {"stage": "upstream_sse", "code": "invalid_tool_identity", "attempt_id": "last"}
+        arguments = {"stage": "tool_args_exhausted", "code": "invalid_tool_arguments",
+                     "tool_reason": "invalid_arguments"}
+        wrapped = {"stage": "upstream_http_error", "error_code": "invalid_tool_calls", "status_code": 502}
+        notes = {"stage": "observer", "code": "bounded_parse_skipped"}
+        originals = {}
+        for key, terminal, tail in (("chat", identity, []), ("wrapped", identity, [wrapped, notes]),
+                                    ("exhausted", arguments, [])):
+            self.store.record_request(self.record(key, credential="a", outcome="error"))
+            payload = {"id": key, "credential": "a", "streaming": True, "status_code": 200,
+                       "first_token_ms": 52, "output_tokens": 80, "outcome": "error",
+                       "attempts": [*start, terminal, *tail]}
+            if key != "exhausted":
+                payload["error_code"] = "upstream_error"
+            else:
+                del payload["outcome"], payload["credential"]
+            originals[key] = json.dumps(payload)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executemany("UPDATE requests SET payload=? WHERE id=?", [(v, k) for k, v in originals.items()])
+            db.commit()
+            history = {i["id"]: i for i in self.store.credential_health_history("a")["items"]}
+            listed = {i["id"]: i for i in self.store.list_records()["items"]}
+            for key, raw in originals.items():
+                expected = json.loads(raw)
+                expected["error_code"] = arguments["code"] if key == "exhausted" else identity["code"]
+                if key == "exhausted":
+                    expected["tool_reason"] = "invalid_arguments"
+                self.assertEqual(listed[key], expected)
+                self.assertEqual(self.store.get_request(key), expected)
+                self.assertEqual(history[key]["error_code"], expected["error_code"])
+                self.assertEqual(history[key].get("tool_reason"), expected.get("tool_reason"))
+                self.assertNotIn("response_state", history[key])
+            self.assertEqual(dict(db.execute("SELECT id,payload FROM requests")), originals)
+
+    def test_tool_error_promotion_never_crosses_attempts_accounts_or_specific_errors(self):
+        failure = {"stage": "upstream_sse", "code": "invalid_tool_identity", "tool_reason": "missing_id"}
+        attempts = [
+            [failure, {"stage": "upstream_attempt", "credential": "a"}],
+            [failure, {"stage": "upstream_http", "status_code": 200}],
+            [failure, {"stage": "upstream_sse", "code": "invalid_sse"}],
+            [failure, {"stage": "failover_recovered"}],
+            [failure, {"stage": "attempts_truncated", "dropped": 2}],
+            [failure, {"stage": "upstream_http_error", "error_code": "other", "status_code": 502}],
+            [{**failure, "stage": "tool_args_retry"}],
+            [{**failure, "credential": "b"}],
+            [{"stage": "upstream_attempt", "credential": "b"}, failure],
+            [{"stage": "upstream_attempt", "attempt_index": 2}, {**failure, "attempt_index": 1}],
+            [{**failure, "attempt_id": "first"},
+             {"stage": "upstream_http_error", "attempt_id": "second", "error_code": "invalid_tool_calls"}],
+            [{"stage": "upstream_sse"}],
+            [],
+        ]
+        for index, trace in enumerate(attempts):
+            self.store.record_request(self.record(f"trace-{index}", credential="a", outcome="error",
+                                                  error_code="upstream_error", attempts=trace))
+        self.store.record_request(self.record("specific", credential="a", outcome="error",
+                                              error_code="client_disconnected", attempts=[failure]))
+        history = {i["id"]: i for i in self.store.credential_health_history("a")["items"]}
+        for row in self.store.list_records()["items"]:
+            self.assertEqual(row["error_code"], "client_disconnected" if row["id"] == "specific" else "upstream_error")
+            self.assertNotIn("tool_reason", row)
+            self.assertNotIn("tool_reason", history[row["id"]])
+            self.assertNotIn("error_code", history[row["id"]])
+        self.assertEqual(self.store.credential_health_history("b")["items"], [])
+
+    def test_attempt_preview_limits_do_not_expose_a_recovered_tool_failure_as_terminal(self):
+        failure = {"stage": "upstream_sse", "code": "invalid_tool_identity", "tool_reason": "missing_id"}
+        trace = [failure, {"stage": "failover_recovered"}, {"stage": "transport", "code": "before_headers"}]
+        self.store.record_request(self.record("count", outcome="error", error_code="upstream_error",
+                                              attempts=[{"stage": "probe"}] * 31 + trace))
+        self.assertTrue(self.store.configure(preview_limit=len(json.dumps(failure)))["ok"])
+        self.store.record_request(self.record("size", outcome="error", error_code="upstream_error", attempts=trace))
+        for key in ("count", "size"):
+            record = self.store.get_request(key)
+            self.assertEqual(record["error_code"], "upstream_error")
+            self.assertNotIn("tool_reason", record)
+
+    def test_response_states_are_explicit_and_do_not_change_outcomes(self):
+        retry = {"stage": "tool_args_retry", "code": "invalid_tool_arguments", "tool_reason": "truncated_call"}
+        for state, outcome in (("complete", "success"), ("truncated", "success"), ("failed", "error"),
+                               ("cancelled", "cancelled")):
+            self.store.record_request(self.record(state, credential="a", outcome=outcome, response_state=state,
+                                                  attempts=[retry, {"stage": "upstream_attempt", "credential": "a"}]))
+        self.store.record_request(self.record("real-error", credential="a", outcome="error", response_state="truncated"))
+        self.store.record_request(self.record("old", credential="a", response_state="partial",
+                                              attempts=[{**retry, "stage": "tool_args_exhausted"}]))
+        history = {i["id"]: i for i in self.store.credential_health_history("a")["items"]}
+        for row in self.store.list_records()["items"]:
+            key = row["id"]
+            self.assertEqual(row["outcome"], history[key]["outcome"])
+            for view in (row, history[key]):
+                if key in ("old", "real-error"):
+                    self.assertNotIn("response_state", view)
+                else:
+                    self.assertEqual(view["response_state"], key)
+                self.assertNotIn("tool_reason", view)
+                self.assertIsNone(view.get("error_code"))
+        self.assertEqual(self.store.get_request("truncated")["attempts"][0], retry)
+        summary = self.store.dashboard()["summary"]
+        self.assertEqual((summary["success"], summary["error"], summary["cancelled"]), (3, 2, 1))
+
     def test_credit_changes_keep_signed_deltas_and_filter_by_account_and_type(self):
         self.store.event("credit", "credit.income", {"credential": "a" * 64, "delta": 500.0, "balance": 530,
                                                      "source": "体验积分", "package_code": "trial",

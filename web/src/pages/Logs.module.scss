@@ -183,6 +183,13 @@
   color: var(--text-muted);
 }
 
+.status,
+.toolIssue {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.toolIssue,
 .secondary {
   display: block;
   margin-top: var(--space-1);

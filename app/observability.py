@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import json
 import time
 
-from app.audit_store import AuditStore, METRICS, number, safe_agent, safe_attempt, safe_label
+from app.audit_store import AuditStore, METRICS, number, safe_agent, safe_attempt, safe_label, safe_tool_reason
 from app.cache_usage import cache_details
 from app.request_context import PATHS, current_context, ensure_context
 
@@ -132,6 +132,9 @@ class _Observation:
     failed: bool = False
     failure_seq: int = 0
     terminal: bool = False
+    truncated: bool = False
+    text_delivered: bool = False
+    validated_finish: str | None = None
     body_finished: bool = False
     status: int | None = None
     streaming: bool = False
@@ -142,10 +145,22 @@ class _Observation:
     messages_wire_input: dict = field(default_factory=dict)
     parser_dropped: int = 0
 
-    def fail(self, code):
+    def fail(self, code, *, tool_reason=None):
         self.failed = True
         self.failure_seq += 1
         self.record["error_code"] = safe_label(code, 80) or "upstream_error"
+        if reason := safe_tool_reason(tool_reason):
+            self.record["tool_reason"] = reason
+        else:
+            self.record.pop("tool_reason", None)
+
+    def wire_error(self, code):
+        # The public protocol can wrap a precise local diagnosis in a numeric
+        # HTTP code or a generic SSE envelope. This is not a second failure.
+        if self.failed and (self.record.get("tool_reason") or not safe_label(code, 80)
+                            or code in ("error", "api_error", "upstream_error", "invalid_tool_calls", "sse_error")):
+            return
+        self.fail(code)
 
     def usage(self, value, source, priority, *, messages_wire=False):
         fields = normalize_usage(value)
@@ -169,22 +184,33 @@ class _Observation:
             self.record["usage_source"] = next(iter(sources)) if len(sources) == 1 else "mixed"
             self.record["usage_sources"] = dict(self.usage_sources)
 
-    def output(self):
-        if self.streaming and self.first_token_ms is None:
+    def output(self, text=None):
+        if not self.streaming:
+            return
+        if isinstance(text, str) and text:
+            self.text_delivered = True
+        if self.first_token_ms is None:
             self.first_token_ms = (time.monotonic() - self.monotonic_start) * 1000
 
     def payload(self, value, source):
         value = _mapping(value)
         kind = value.get("type")
-        error = value.get("error")
-        if error is not None or kind in ("error", "response.failed", "response.incomplete"):
-            error = _mapping(error)
-            self.fail(error.get("code") or error.get("type") or kind or "upstream_error")
         response = _mapping(value.get("response"))
-        if response.get("status") in ("failed", "incomplete", "cancelled"):
-            self.fail("response_" + response["status"])
+        result = value if source == "wire_json" and self.record.get("protocol") == "responses" else response
+        status = result.get("status")
+        if status in ("failed", "cancelled"):
+            self.wire_error("response_" + status)
+        elif status == "incomplete" or kind == "response.incomplete":
+            if _mapping(result.get("incomplete_details")).get("reason") == "max_output_tokens":
+                self.truncated = self.terminal = True
+            else:
+                self.wire_error("response_incomplete")
+        error = value.get("error")
+        if error is not None or kind in ("error", "response.failed"):
+            error = _mapping(error)
+            self.wire_error(error.get("code") or error.get("type") or kind or "upstream_error")
         if response.get("error"):
-            self.fail(_mapping(response["error"]).get("code") or "upstream_error")
+            self.wire_error(_mapping(response["error"]).get("code") or "upstream_error")
         for item in (value, response, _mapping(value.get("message"))):
             usage = item.get("usage")
             # The gateway starts Messages streams before it receives any measured counts.
@@ -196,26 +222,37 @@ class _Observation:
                 self.record["public_model"] = model
         if kind in ("message_stop", "response.completed"):
             self.terminal = True
+        if (kind == "message_delta" and _mapping(value.get("delta")).get("stop_reason") == "max_tokens"
+                or source == "wire_json" and value.get("stop_reason") == "max_tokens"):
+            self.truncated = True
         if kind in ("response.output_text.delta", "response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta") and value.get("delta"):
-            self.output()
+            self.output(value["delta"] if kind == "response.output_text.delta" else None)
         if kind == "content_block_delta":
             delta = _mapping(value.get("delta"))
             if any(delta.get(key) for key in ("text", "thinking", "partial_json")):
-                self.output()
+                self.output(delta.get("text"))
         choices = value.get("choices")
         if isinstance(choices, list):
             for choice in choices[:16]:
                 choice = _mapping(choice)
                 if choice.get("finish_reason") is not None:
                     self.terminal = True
+                    if choice["finish_reason"] == "length":
+                        self.truncated = True
                 delta = _mapping(choice.get("delta"))
-                meaningful = any(delta.get(key) for key in ("content", "reasoning_content", "reasoning"))
+                if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
+                    self.output(delta.get("content"))
+                    continue
                 calls = delta.get("tool_calls")
-                functions = [_mapping(delta.get("function_call"))]
-                if isinstance(calls, list):
-                    functions += [_mapping(_mapping(call).get("function")) for call in calls[:16]]
-                if meaningful or any(call.get("name") or call.get("arguments") for call in functions):
+                legacy = _mapping(delta.get("function_call"))
+                if legacy.get("name") or legacy.get("arguments"):
                     self.output()
+                elif isinstance(calls, list):
+                    for call in calls[:16]:
+                        function = _mapping(_mapping(call).get("function"))
+                        if function.get("name") or function.get("arguments"):
+                            self.output()
+                            break
 
 
 def observe_discard():
@@ -252,6 +289,13 @@ def observe_route(public_model, upstream_model, profile, credential):
             clean = safe_label(value)
             if clean is not None:
                 observation.record[key] = clean
+
+
+def observe_validated_finish(reason):
+    """Retain the validated result for large final envelopes skipped by the bounded parser."""
+    observation = _current.get()
+    if observation is not None:
+        observation.validated_finish = reason if reason in ("stop", "length", "tool_calls") else None
 
 
 def observe_usage(usage):
@@ -316,12 +360,12 @@ def observe_nested(model):
         _append_attempt(parent, safe_attempt(entry))
 
 
-def observe_failure(code):
+def observe_failure(code, *, tool_reason=None):
     """Record a failure and return its sequence number for scoped recovery."""
     observation = _current.get()
     if observation is None:
         return None
-    observation.fail(code)
+    observation.fail(code, tool_reason=tool_reason)
     return observation.failure_seq
 
 
@@ -341,6 +385,7 @@ def observe_recovery(through=None):
     code = observation.record.get("error_code") or "upstream_error"
     observation.failed = False
     observation.record["error_code"] = None
+    observation.record.pop("tool_reason", None)
     observe_attempt("failover_recovered", code=code)
 
 
@@ -351,6 +396,7 @@ class _Parser:
         self.event_data = bytearray()
         self.discard_line = False
         self.discard_event = False
+        self.incomplete_event = False
         self.json_oversized = False
 
     def _decode(self, raw, source):
@@ -368,11 +414,16 @@ class _Parser:
         if not line:
             if self.event_data and not self.discard_event:
                 self._decode(self.event_data, "wire_sse")
+            if self.incomplete_event and not self.observation.truncated and not self.observation.failed:
+                self.observation.fail("response_incomplete")
             self.event_data.clear()
-            self.discard_event = False
+            self.discard_event = self.incomplete_event = False
         elif line.startswith(b"event:"):
-            if line[6:].strip() in (b"error", b"response.failed", b"response.incomplete"):
-                self.observation.fail("sse_error")
+            event = line[6:].strip()
+            if event in (b"error", b"response.failed"):
+                self.observation.wire_error("sse_error")
+            elif event == b"response.incomplete":
+                self.incomplete_event = True
         elif line.startswith(b"data:") and not self.discard_event:
             data = line[5:].lstrip(b" ")
             if len(self.event_data) + len(data) + 1 > _PARSE_LIMIT:
@@ -537,10 +588,24 @@ class AuditMiddleware:
     async def _submit(self, observation, monotonic_start, cancelled):
         if not observation.body_finished and not cancelled and not observation.failed:
             observation.fail("incomplete_response")
+        # Responses repeats the entire answer in its final event. A large
+        # response must not be misclassified just because we skipped that JSON.
+        if observation.parser_dropped and observation.validated_finish:
+            observation.truncated |= observation.validated_finish == "length"
+            if observation.record["protocol"] == "responses":
+                observation.terminal = True
         if observation.streaming and not observation.terminal and not cancelled and not observation.failed:
             observation.fail("incomplete_stream")
         outcome = "cancelled" if cancelled else (
             "error" if observation.failed or not observation.status or observation.status >= 400 else "success")
+        if observation.record["protocol"] in ("chat", "messages", "responses"):
+            if cancelled:
+                state = "cancelled"
+            elif outcome == "error":
+                state = "partial" if observation.text_delivered else "failed"
+            else:
+                state = "truncated" if observation.truncated else "complete"
+            observation.record["response_state"] = state
         observation.record.update(status_code=observation.status, outcome=outcome,
                                   streaming=observation.streaming,
                                   duration_ms=(time.monotonic() - monotonic_start) * 1000,

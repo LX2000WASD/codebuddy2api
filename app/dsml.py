@@ -270,9 +270,12 @@ class SSERepairer:
             return [line]
         if not isinstance(chunk, dict):
             return [line]
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            # A usage trailer can arrive while a partial opener is still buffered.
+            return [line]
         self._template = {key: chunk[key] for key in ("id", "model") if chunk.get(key) is not None}
-        choices = chunk.get("choices") or []
-        choice = choices[0] if isinstance(choices[0], dict) else {}
+        choice = choices[0]
         delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
         mutated = False
         for tool in delta.get("tool_calls") or []:

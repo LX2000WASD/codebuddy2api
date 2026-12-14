@@ -20,6 +20,7 @@ from app.inbound_limits import ConcurrencyLimitMiddleware
 from app.response_lifecycle import close_stream
 
 ROUTES = ("/v1/chat/completions", "/v1/responses", "/v1/messages")
+LIVE_STREAMS = tuple((mode, route) for mode in ("compatible", "realtime") for route in ROUTES)
 TOOLS = [{"type": "function", "function": {"name": "synthetic_tool", "parameters": {"type": "object"}}}]
 # Retry pre-send connection failures once; ambiguous post-send failures do not replay by default.
 REPLAYABLE = (httpx.ConnectError, httpx.ConnectTimeout)
@@ -27,19 +28,36 @@ AMBIGUOUS = (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, http
              httpx.WriteTimeout)
 HTTP_STATUSES = (400, 403, 429, 503)
 TERMINALS = ("data: [DONE]", '"response.completed"', '"message_stop"')
+DONE = b"data: [DONE]\n\n"
+
+
+def chat_frame(delta, finish=None, **fields):
+    chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}], "model": "auto", **fields}
+    return ("data: " + json.dumps(chunk) + "\n\n").encode()
 
 
 def sse_body(text="ok"):
-    chunks = [{"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}], "model": "auto"},
-              {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "model": "auto",
-               "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}}]
-    return "".join("data: " + json.dumps(c) + "\n\n" for c in chunks).encode() + b"data: [DONE]\n\n"
+    usage = {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+    return chat_frame({"content": text}) + chat_frame({}, "stop", usage=usage) + DONE
+
+
+def decoded_events(response):
+    return [json.loads(line[5:]) for line in response.iter_lines()
+            if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+
+
+def visible_text(route, events):
+    if route == "/v1/responses":
+        return "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+    if route == "/v1/messages":
+        return "".join(e["delta"]["text"] for e in events
+                       if e["type"] == "content_block_delta" and e["delta"]["type"] == "text_delta")
+    return "".join(c["delta"].get("content") or "" for e in events for c in e.get("choices", []))
 
 
 def decoded_calls(route, stream, response):
     if stream:
-        events = [json.loads(line[5:]) for line in response.iter_lines()
-                  if line.startswith("data:") and line[5:].strip() != "[DONE]"]
+        events = decoded_events(response)
     if route == "/v1/responses":
         body = next(e["response"] for e in events if e["type"] == "response.completed") if stream else response.json()
         return [(item["call_id"], item["name"], json.loads(item["arguments"]))
@@ -191,11 +209,177 @@ class StreamStatusTests(unittest.TestCase):
                 self.assertEqual(decoded_calls(ROUTES[0], stream, response), [("call_1", "haha", {})])
                 self.assertEqual(len(self.requests), 1)
 
-    def test_collected_failure_attempts_in_sqlite(self):
+    def _enable_audit(self):
         from tempfile import TemporaryDirectory
         from app.audit_store import AuditStore
         from app.observability import AuditMiddleware
 
+        directory = self.enterContext(TemporaryDirectory())
+        store = AuditStore(Path(directory) / "logs.sqlite3")
+        self.addCleanup(store.close)
+        self.client = self.enterContext(TestClient(AuditMiddleware(converter.app, {"audit_store": store})))
+        return store
+
+    def _audited_text_stream(self, store, mode, route, wire, *, tools=False):
+        store.clear("all")
+        self.requests.clear()
+        self.respond = lambda request: httpx.Response(200, content=wire, headers={"content-type": "text/event-stream"})
+        # The direct compatible path forwards reasoning as it arrives, even without tools.
+        with patch.dict(converter.CONFIG, {"stream_mode": mode, "stream_tools": True, "coalesce_reasoning": False}):
+            response = self.post(route, stream=True, tools=tools)
+        self.assertEqual(len(self.requests), 1)
+        events = decoded_events(response)
+        if route == "/v1/chat/completions":
+            # Realtime can pass through null/[] decorations, but never a tool call.
+            for event in events:
+                for choice in event.get("choices", []):
+                    self.assertIsNone(choice["delta"].get("function_call"))
+                    self.assertIn(choice["delta"].get("tool_calls"), (None, []))
+        else:
+            for marker in ('"function_call"', '"tool_calls"', '"tool_use"', "response.function_call_arguments."):
+                self.assertNotIn(marker, response.text)
+        record, = store.list_records()["items"]
+        self.assertEqual(record["status_code"], response.status_code)
+        self.assertEqual(record["stream_mode"], mode)
+        return response, record, events
+
+    def test_live_tool_failures_are_partial_only_after_visible_text(self):
+        store = self._enable_audit()
+        text = chat_frame({"content": "private-answer"})
+        thinking = (chat_frame({"content": "", "reasoning_content": "private-thought"})
+                    + b'data: {"choices":[],"usage":{"completion_tokens":9}}\n\n')
+        function = {"name": "synthetic_tool", "arguments": '{"key":"private-argument"}'}
+        call = {"index": 0, "type": "function", "function": function}
+        missing_id = chat_frame({"tool_calls": [call]}) + chat_frame({}, "tool_calls") + DONE
+        legacy = chat_frame({"function_call": function}, "stop") + DONE
+        cases = (
+            (text + missing_id, True, 200, "partial", "missing_id"),
+            (missing_id, True, 502, "failed", "missing_id"),
+            (thinking + missing_id, True, 200, "failed", "missing_id"),
+            (text + legacy, False, 200, "partial", "unsupported_function_call"),
+        )
+        for mode, route in LIVE_STREAMS:
+            for wire, tools, status, state, reason in cases:
+                with self.subTest(mode=mode, route=route, status=status, state=state, reason=reason):
+                    response, record, events = self._audited_text_stream(store, mode, route, wire, tools=tools)
+                    self.assertEqual(response.status_code, status, response.text)
+                    self.assertEqual(record["streaming"], status == 200)
+                    self.assertEqual((record["outcome"], record["response_state"]), ("error", state))
+                    fault = ("invalid_tool_identity", reason)
+                    self.assertEqual((record["error_code"], record["tool_reason"]), fault)
+                    self.assertEqual([(a["code"], a["tool_reason"]) for a in record["attempts"]
+                                      if a["stage"] == "upstream_sse"], [fault])
+                    for marker in (*TERMINALS, '"response.incomplete"', "synthetic_tool", "private-argument"):
+                        self.assertNotIn(marker, response.text)
+                    for private in ("private-", "synthetic_tool"):
+                        self.assertNotIn(private, json.dumps(record))
+                    if status == 502:
+                        self.assertNotIn("text/event-stream", response.headers["content-type"])
+                        self.assertIsNone(record["first_token_ms"])
+                        continue
+                    self.assertFalse(any(c.get("finish_reason") for e in events for c in e.get("choices", [])))
+                    self.assertEqual(events[-1]["error"]["code"], 502)
+                    self.assertEqual(sum("error" in event for event in events), 1)
+                    self.assertEqual(visible_text(route, events[:-1]), "private-answer" if state == "partial" else "")
+                    self.assertIsNotNone(record["first_token_ms"])
+                    if state == "failed":
+                        self.assertIn("private-thought", response.text)
+                        self.assertEqual(record["output_tokens"], 9)
+
+    def test_plain_stream_ignores_empty_legacy_function_call_at_stop_or_length(self):
+        store = self._enable_audit()
+        decorations = {"function_call": None, "tool_calls": []}
+        prefix = (chat_frame({"role": "assistant", "content": "", **decorations})
+                  + chat_frame({"content": "answer", **decorations}))
+        placeholder = {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [],
+                       "function_call": {"name": "", "arguments": ""}}
+        usage = {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+        for mode, route in LIVE_STREAMS:
+            for finish, state in (("stop", "complete"), ("length", "truncated")):
+                with self.subTest(mode=mode, route=route, finish=finish):
+                    wire = prefix + chat_frame(placeholder, finish, usage=usage) + DONE
+                    response, record, events = self._audited_text_stream(store, mode, route, wire)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(visible_text(route, events), "answer")
+                    self.assertFalse(any(e.get("error") for e in events))
+                    self.assertEqual(record["total_tokens"], usage["total_tokens"])
+                    self.assertEqual((record["outcome"], record["response_state"]), ("success", state))
+                    self.assertIsNone(record.get("error_code"))
+                    self.assertIsNone(record.get("tool_reason"))
+                    if route == "/v1/responses":
+                        terminal = "response.completed" if finish == "stop" else "response.incomplete"
+                        self.assertEqual(events[-1]["type"], terminal)
+                        if finish == "length":
+                            self.assertEqual(events[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
+                    elif route == "/v1/messages":
+                        self.assertEqual(events[-1]["type"], "message_stop")
+                        self.assertEqual(events[-2]["delta"]["stop_reason"], "end_turn" if finish == "stop" else "max_tokens")
+                    else:
+                        self.assertEqual(events[-1]["choices"][0]["finish_reason"], finish)
+                        self.assertEqual(response.text.count("data: [DONE]"), 1)
+
+    def test_large_aggregate_envelopes_keep_validated_finish_and_usage(self):
+        store = self._enable_audit()
+        text = "answer" * 3000
+        for route in ROUTES:
+            for stream in (False, True):
+                for finish, state in (("stop", "complete"), ("length", "truncated")):
+                    with self.subTest(route=route, stream=stream, finish=finish), patch.dict(
+                            converter.CONFIG, {"stream_mode": "compatible", "stream_tools": False}):
+                        store.clear("all")
+                        self.requests.clear()
+                        wire = (chat_frame({"content": text}) + chat_frame(
+                            {"function_call": {"name": "", "arguments": ""}}, finish,
+                            usage={"prompt_tokens": 2, "completion_tokens": 5000, "total_tokens": 5002}) + DONE)
+                        self.respond = lambda request: httpx.Response(200, content=wire)
+                        result = self.post(route, stream=stream, tools=True)
+                        self.assertEqual((result.status_code, len(self.requests)), (200, 1))
+                        if stream:
+                            self.assertEqual(visible_text(route, decoded_events(result)), text)
+                        else:
+                            self.assertIn(text, result.text)
+                        record, = store.list_records()["items"]
+                        self.assertEqual((record["outcome"], record["response_state"], record["total_tokens"]),
+                                         ("success", state, 5002))
+                        self.assertFalse(record.get("error_code"))
+                        self.assertNotIn(text[:60], json.dumps(record))
+
+    def test_length_cannot_commit_or_regenerate_a_tool_call(self):
+        store = self._enable_audit()
+        for direct in (True, False):
+            for args in ('{"key":"v"}', '{"key":'):
+                with self.subTest(direct=direct, args=args), patch.dict(converter.CONFIG, {
+                        "stream_mode": "compatible", "stream_tools": direct, "tool_call_max_retry": 2}):
+                    store.clear("all")
+                    self.requests.clear()
+                    call = {"index": 0, "id": "call", "type": "function",
+                            "function": {"name": "synthetic_tool", "arguments": args}}
+                    wire = (chat_frame({"content": "first"}) + chat_frame({"tool_calls": [call]})
+                            + chat_frame({}, "length", usage={"total_tokens": 19}) + DONE)
+                    self.respond = lambda request: httpx.Response(200, content=wire)
+                    result = self.post(ROUTES[0], stream=True, tools=True)
+                    self.assertEqual((result.status_code, len(self.requests)), (200 if direct else 502, 1))
+                    self.assertNotIn("[DONE]", result.text)
+                    self.assertNotIn(r'\"v\"}', result.text)
+                    record, = store.list_records()["items"]
+                    self.assertEqual((record["outcome"], record["response_state"], record["error_code"],
+                                      record["tool_reason"], record["total_tokens"]),
+                                     ("error", "partial" if direct else "failed",
+                                      "invalid_tool_arguments", "truncated_call", 19))
+                    self.assertFalse(any(e["stage"] in ("upstream_http_error", "tool_args_retry")
+                                         for e in record["attempts"]))
+
+    def test_chat_length_cannot_mask_a_later_stream_error(self):
+        store = self._enable_audit()
+        wire = chat_frame({"content": "answer"}) + chat_frame({}, "length") + b"data: not-json\n\n" + DONE
+        response, record, events = self._audited_text_stream(store, "compatible", ROUTES[0], wire)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(events[-2]["choices"][0]["finish_reason"], "length")
+        self.assertIn("error", events[-1])
+        self.assertNotIn("data: [DONE]", response.text)
+        self.assertEqual((record["outcome"], record["response_state"]), ("error", "partial"))
+
+    def test_collected_failure_attempts_in_sqlite(self):
         class Broken(httpx.AsyncByteStream):
             async def __aiter__(self):
                 yield b'data: {"choices":[{"delta":{"content":"private-text"}}]}\n\n'
@@ -252,10 +436,7 @@ class StreamStatusTests(unittest.TestCase):
             (response(frame(call) + done), "tool_args_exhausted", "invalid_tool_arguments", 2),
         ]
         payload = {"model": "auto", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "web_search"}]}
-        directory = self.enterContext(TemporaryDirectory())
-        store = AuditStore(Path(directory) / "logs.sqlite3")
-        self.addCleanup(store.close)
-        client = self.enterContext(TestClient(AuditMiddleware(converter.app, {"audit_store": store})))
+        store = self._enable_audit()
         search = self.enterContext(patch.object(converter, "_web_search"))
         converter.CONFIG["tool_call_max_retry"] = 1
         for responder, stage, code, expected in cases:
@@ -263,7 +444,7 @@ class StreamStatusTests(unittest.TestCase):
                 store.clear("all")
                 self.respond = responder
                 self.requests.clear()
-                result = client.post(ROUTES[0], json=payload)
+                result = self.client.post(ROUTES[0], json=payload)
                 self.assertEqual(result.status_code, 502, result.text)
                 self.assertEqual(len(self.requests), expected)
                 search.assert_not_called()
@@ -274,6 +455,9 @@ class StreamStatusTests(unittest.TestCase):
                 self.assertEqual(any(e["stage"] == "upstream_http" for e in entries), code != "before_headers")
                 if expected == 2:
                     self.assertIn(("tool_args_retry", code), [(e["stage"], e.get("code")) for e in entries])
+                    self.assertEqual((record["response_state"], record["error_code"]), ("failed", code))
+                    self.assertEqual([e["tool_reason"] for e in entries if e["stage"].startswith("tool_args_")],
+                                     [record["tool_reason"]] * 2)
                 for private in ("private-", "other-id", "WebSearch", '"arguments":'):
                     self.assertNotIn(private, json.dumps(entries))
 

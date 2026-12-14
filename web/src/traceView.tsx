@@ -2,6 +2,7 @@ import { useId, useMemo, useState } from "react";
 import { metric, number, type RecordValue } from "./api";
 import { healthCauseLabel } from "./credentialHealth";
 import { useT } from "./i18n";
+import { ToolFailure, knownToolReason, toolErrorCode } from "./requestDiagnostics";
 import { Badge } from "./ui";
 import { Fields, webToolLabel } from "./values";
 import s from "./traceView.module.scss";
@@ -31,6 +32,7 @@ const STAGES: Record<string, StageMeta> = {
   upstream_http: { label: "logs.stage.upstreamHttp", tone: "normal" },
   upstream_http_error: { label: "logs.stage.upstreamHttpError", tone: "failed" },
   upstream_error: { label: "cred.history.stage.error", tone: "failed", attributed: true },
+  upstream_sse: { label: "cred.history.stage.stream", tone: "failed" },
   upstream_sse_error: { label: "cred.history.stage.stream", tone: "failed", attributed: true },
   upstream_circuit_open: { label: "cred.history.stage.circuit", tone: "failed", attributed: true },
   transport: { label: "logs.stage.transport", tone: "failed" },
@@ -185,10 +187,23 @@ function CopyId({ value, label: ariaLabel }: { value: string; label: string }) {
   );
 }
 
+function extraFields(raw: RecordValue, tool: string | null) {
+  if (!tool && !("tool_reason" in raw)) return raw;
+  const extra = { ...raw };
+  delete extra.tool_reason;
+  if (tool) {
+    for (const key of ["code", "error_code", "upstream_code"]) {
+      if (extra[key] === tool) delete extra[key];
+    }
+  }
+  return extra;
+}
+
 function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
   const t = useT();
   const meta = Object.hasOwn(STAGES, step.stage) ? STAGES[step.stage] : null;
   const upstreamCode = meta?.attributed ? label(step.raw, "upstream_code") : null;
+  const failure = toolErrorCode(step.raw.code) ?? toolErrorCode(step.raw.error_code);
   const tool = webToolLabel(step.raw.model);
   const [expanded, setExpanded] = useState(false);
   const parts: string[] = [];
@@ -224,12 +239,14 @@ function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
               HTTP {step.statusCode}
             </Badge>
           )}
-          {meta?.attributed ? (
+          {!failure && meta?.attributed ? (
             <Badge tone="bad">{healthCauseLabel(step.raw.code)}</Badge>
-          ) : step.errorCode !== null ? (
+          ) : !failure && step.errorCode !== null ? (
             <Badge tone={step.tone === "failed" ? "bad" : "neutral"}>{step.errorCode}</Badge>
           ) : null}
-          {upstreamCode && <Badge>{t("cred.history.upstream", { code: upstreamCode })}</Badge>}
+          {upstreamCode && upstreamCode !== failure && (
+            <Badge>{t("cred.history.upstream", { code: upstreamCode })}</Badge>
+          )}
           {step.retryAfter !== null && (
             <Badge tone="warn">{t("logs.trace.retryAfter", { n: step.retryAfter })}</Badge>
           )}
@@ -248,21 +265,25 @@ function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
           </div>
         )}
         {route && <div className={s.route}>{route}</div>}
-        {step.tone === "failed" && typeof step.raw.upstream_msg === "string" && (
+        {failure ? (
+          <div className={s.message}>
+            <ToolFailure code={failure} reason={step.raw.tool_reason} detailed />
+          </div>
+        ) : step.tone === "failed" && typeof step.raw.upstream_msg === "string" ? (
           <div className={s.message}>{step.raw.upstream_msg}</div>
-        )}
+        ) : null}
         {step.upstreamRequestId !== null && (
           <CopyId value={step.upstreamRequestId} label={t("logs.trace.copyRequestId")} />
         )}
         <details className={s.fields} onToggle={(event) => setExpanded(event.currentTarget.open)}>
           <summary>
-            {t("logs.attemptN", { n: step.ordinal })}
+            {t("logs.trace.stageN", { n: step.ordinal })}
             {parts.length > 0 && <span> · {parts.join(" · ")}</span>}
             {(step.durationMs !== null || step.cumulativeMs > 0) && (
               <span> · {t("logs.trace.cumulative", { ms: metric(step.cumulativeMs) })}</span>
             )}
           </summary>
-          {expanded && <Fields data={step.raw} />}
+          {expanded && <Fields data={extraFields(step.raw, failure)} />}
         </details>
       </div>
     </li>
@@ -310,7 +331,15 @@ export function RequestTrace({
       </ol>
       <details className={s.rawData} onToggle={(event) => setRawOpen(event.currentTarget.open)}>
         <summary>{t("logs.trace.raw")}</summary>
-        {rawOpen && <pre>{JSON.stringify(attempts, null, 2)}</pre>}
+        {rawOpen && (
+          <pre>
+            {JSON.stringify(
+              attempts,
+              (key, value: unknown) => (key === "tool_reason" ? knownToolReason(value) : value),
+              2,
+            )}
+          </pre>
+        )}
       </details>
     </>
   );
