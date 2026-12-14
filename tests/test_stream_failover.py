@@ -479,6 +479,125 @@ class StreamFailoverTests(fixtures.RegionRoutingFixture):
         self.assertEqual(len(sent), 1, "11140 不得换号重放")
         self.assertEqual(self.failover_lines(), [])
 
+    def test_ambiguous_request_verdicts_do_not_suspend_or_retry(self):
+        control = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(control.close)
+        converter.CONFIG["control_store"] = control
+        store, self.client = self.audited_client()
+        for body, cause in (({"code": "11-128", "msg": "request illegal"}, "channel"),
+                            ({"error": {"code": 11128, "message": "request illegal"}}, "channel"),
+                            ({"message": "request illegal"}, "request"),
+                            ({"code": 11140, "msg": "request rejected"}, "request"),
+                            ({"code": 11140, "msg": "request illegal", "displayMsg": {"zh": "请求过于频繁"}},
+                             "rate_limit"),
+                            ({"error": {"code": 11140, "message": "too many requests"}}, "rate_limit")):
+            with self.subTest(body=body), allow_failover(3):
+                self.fresh_pool()
+                self.poison_with_status(403, body)
+                response, sent = self.stream_post()
+                self.assertEqual(response.status_code, 403, response.text)
+                self.assertEqual(len(sent), 1)
+                self.assertFalse(self.pool._auth_fails)
+                self.assertTrue(all(self.pool._healthy(entry) for entry in self.pool.entries()))
+                self.assertFalse(any(row.get("restricted") for row in control.snapshot()["credentials"].values()))
+                self.assertEqual(bool(self.pool._model_fail), cause == "rate_limit")
+                identity = self.entries[self.poison_uid]["account_key"]
+                item = store.credential_health_history(identity)["items"][0]
+                self.assertEqual((item["cause"], item["status_code"]), (cause, 403))
+
+    def test_site_denials_require_distinct_accounts_and_expire_without_a_probe(self):
+        self.add_account("second-cn", "cn-cli")
+        self.configure(profiles=("cn-cli", "second-cn", "intl-cli"))
+        current = {entry["uid"]: entry for entry in self.pool._entries}
+
+        def select(uid):
+            for key, entry in current.items():
+                entry["fail_until"] = 0 if key == uid else float("inf")
+
+        with patch("app.upstream_errors.time") as clock, allow_failover(2):
+            clock.monotonic.return_value = 100
+            for uid in ("cn-cli", "cn-cli", "second-cn"):
+                select(uid)
+                self.arm_next = True
+                self.poison = lambda request: httpx.Response(403, text="<html>Denied</html>")
+                response, sent = self.stream_post()
+                self.assertEqual((response.status_code, self.uids(sent)), (403, [uid]))
+                self.assertFalse(self.pool._auth_fails)
+                self.assertEqual(current[uid]["fail_until"], 0)
+            select("cn-cli")
+            self.poison_uid = None
+            clock.monotonic.return_value = 104.1
+            response, sent = self.stream_post()
+            self.assertEqual((response.status_code, response.headers.get("Retry-After")), (503, "56"))
+            self.assertEqual(response.json()["error"]["code"], "shared_outage")
+            self.assertEqual(sent, [])
+            select("intl-cli")
+            self.assertEqual(self.stream_post()[0].status_code, 200)
+            clock.monotonic.return_value = 160
+            select("cn-cli")
+            recovered, sent = self.stream_post()
+            self.assertEqual((recovered.status_code, len(sent)), (200, 1))
+
+    def test_200_is_not_a_success_until_the_stream_is_validated(self):
+        for stream in (False, True):
+            for raw in (b"", b": ping\n\n", b"data: not-json\n\n",
+                        b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+                        b'data: {"error":{"message":"late upstream failure"}}\n\n'):
+                with self.subTest(stream=stream, raw=raw):
+                    self.configure(profiles=("cn-cli",))
+                    entry = self.entries["cn-cli"]
+                    self.pool.note_transport_failure(entry["cm"])
+                    self.arm_next = True
+                    self.poison_once = True
+                    self.poison = lambda request: httpx.Response(200, content=raw)
+                    self.stream = stream
+                    failure, sent = self.stream_post()
+                    self.assertEqual(len(sent), 1)
+                    self.assertNotIn("[DONE]", failure.text)
+                    self.assertGreaterEqual(self.pool._transport_fails[entry["id"]], 1)
+                    self.assertEqual(self.stream_post()[0].status_code, 200)
+                    self.assertNotIn(entry["id"], self.pool._transport_fails)
+
+    def test_in_band_restriction_after_partial_output_is_audited_and_not_replayed(self):
+        control = ControlStore(self.root / "control.sqlite3")
+        self.addCleanup(control.close)
+        converter.CONFIG["control_store"] = control
+        store, client = self.audited_client()
+        self.arm_next = True
+        self.poison = lambda request: httpx.Response(200, content=(
+            b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+            b'data: {"error":{"code":11140,"message":"request illegal"}}\n\n'))
+        with allow_failover(2):
+            response = client.post("/v1/chat/completions", json=self.payload(stream=True))
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("[DONE]", response.text)
+        identity = self.entries[self.poison_uid]["account_key"]
+        self.assertTrue(control.snapshot()["credentials"][identity]["restricted"])
+        item = store.credential_health_history(identity)["items"][0]
+        self.assertEqual((item["outcome"], item["cause"], item["upstream_code"]),
+                         ("error", "restriction", "11140"))
+
+    def test_business_error_frames_reach_every_protocol_without_replay(self):
+        for endpoint in fixtures.GENERATIONS:
+            for stream in (False, True):
+                for code, expected in ((6021, 503), (6004, 429), (14003, 503), (14018, 429)):
+                    with self.subTest(endpoint=endpoint, stream=stream, code=code), allow_failover(2):
+                        self.fresh_pool()
+                        self.arm_next = True
+                        self.stream = stream
+                        frame = json.dumps({"code": code, "msg": "refused"}).encode()
+                        self.poison = lambda request: httpx.Response(200, content=b"data: " + frame + b"\n\n")
+                        response, sent = self.stream_post(endpoint)
+                        self.assertEqual(response.status_code, expected, response.text)
+                        self.assertEqual(len(sent), 1)
+                        self.assertFalse(self.pool._auth_fails)
+                        self.assertEqual(response.json()["error"]["code"], code)
+                        entry = next(row for row in self.pool.entries() if row["uid"] == self.poison_uid)
+                        self.assertEqual(self.pool._healthy(entry), code != 14018)
+                        self.assertEqual(self.pool._model_healthy(entry, "shared-model"), code not in (6004, 14003))
+                        if code == 6021:
+                            self.assertEqual(response.headers.get("Retry-After"), "5")
+
     def test_restricted_account_receives_no_further_requests(self):
         """命中一次 11140 即持久停权：该账号不再被选中，后面的请求不会再撞它。"""
         control = ControlStore(self.root / "control.sqlite3")
@@ -531,8 +650,7 @@ class StreamFailoverTests(fixtures.RegionRoutingFixture):
                 self.assertEqual(len(sent), 1)
                 self.assertEqual(self.failover_lines(), [])
         self.assertFalse(converter._failover_safe(
-            converter.UpstreamHTTPError(403, json.dumps(refusal).encode()),
-            json.dumps(refusal).encode()))
+            converter.UpstreamHTTPError(403, json.dumps(refusal).encode())))
 
     def test_account_and_model_restrictions_are_not_replayed(self):
         for status, code in ((400, 11128), (403, 11140), (403, 11148)):
@@ -564,8 +682,7 @@ class StreamFailoverTests(fixtures.RegionRoutingFixture):
                     if wrapped:
                         payload = {"code": "error", "error": {"code": code, "message": "model failure"}}
                     raw = json.dumps(payload).encode()
-                    self.assertFalse(converter._failover_safe(
-                        converter.UpstreamHTTPError(status, raw), raw))
+                    self.assertFalse(converter._failover_safe(converter.UpstreamHTTPError(status, raw)))
 
     def test_prompt_prepend_is_not_duplicated_across_failover(self):
         self.fresh_pool()

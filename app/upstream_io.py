@@ -8,12 +8,14 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from io import StringIO
 import math
+import re
 import time
 
 import json
 import httpx
 
 from app.content_filter import ContentFilterDetector
+from app.upstream_errors import classify
 from app.upstream_compat import should_channel_fallback
 from app.site_routing import profile_for_headers
 
@@ -21,10 +23,17 @@ from app.site_routing import profile_for_headers
 class UpstreamResponseError(Exception):
     """Preserve upstream HTTP status and error bytes for protocol-specific mapping."""
 
-    def __init__(self, status, raw):
+    def __init__(self, status, raw, *, retry_after=None, verdict=None):
         self.status = status
         self.raw = raw
+        self.verdict = verdict
+        self.retry_after = retry_after
+        self.headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
         super().__init__(f"upstream HTTP {status}")
+
+
+class UpstreamFrameError(UpstreamResponseError):
+    """A business error delivered inside a successful HTTP response; never replay."""
 
 
 class UpstreamProtocolError(httpx.RemoteProtocolError):
@@ -54,11 +63,9 @@ class UpstreamTimeout(httpx.ReadTimeout):
 class UpstreamHTTPError(UpstreamResponseError):
     """Distinguish actual upstream HTTP errors from failures synthesized while collecting a response."""
 
-    def __init__(self, status, raw, *, retry_after=None, from_channel_fallback=False):
-        super().__init__(status, raw)
-        self.retry_after = retry_after
+    def __init__(self, status, raw, *, retry_after=None, from_channel_fallback=False, verdict=None):
+        super().__init__(status, raw, retry_after=retry_after, verdict=verdict or classify(status, raw))
         self.from_channel_fallback = from_channel_fallback
-        self.headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
 
 
 MAX_RETRY_AFTER = 86400
@@ -175,24 +182,74 @@ def seal_tool_identities(states, declared_names=None) -> None:
             seal_tool_identity(state, declared_names)
 
 
+# The email parser alone accepts trailing junk, including a second, conflicting date.
+_HTTP_DATE_RE = re.compile(
+    r"(?:(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [a-z]{3} \d{4}"
+    r"|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-[a-z]{3}-\d{2})"
+    r" \d{2}:\d{2}:\d{2} GMT"
+    r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [a-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})",
+    re.IGNORECASE,
+)
+
+
+def _retry_text(value) -> str:
+    if not isinstance(value, str) or len(value) > 128 or not value.isascii() or not value.isprintable():
+        return ""
+    return value.strip()
+
+
+def _retry_delay(seconds) -> int | None:
+    return math.ceil(seconds) if 0 <= seconds <= MAX_RETRY_AFTER else None
+
+
 def parse_retry_after(value, *, now=None) -> int | None:
     """Normalize bounded Retry-After seconds or HTTP dates; ignore invalid or expired values."""
-    if not isinstance(value, str) or len(value) > 128 or not value.isascii() or not value.isprintable():
-        return None
-    value = value.strip()
-    if not value:
+    value = _retry_text(value)
+    if value.isdecimal():
+        return _retry_delay(int(value))
+    if not _HTTP_DATE_RE.fullmatch(value):
         return None
     try:
-        if value.isdecimal():
-            delay = int(value)
-        else:
-            deadline = parsedate_to_datetime(value)
-            if deadline.tzinfo is None:
-                deadline = deadline.replace(tzinfo=timezone.utc)  # Obsolete HTTP asctime uses GMT.
-            delay = deadline.timestamp() - (time.time() if now is None else now)
-        return math.ceil(delay) if 0 <= delay <= MAX_RETRY_AFTER else None
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)  # Obsolete HTTP asctime uses GMT.
+        return _retry_delay(deadline.timestamp() - (time.time() if now is None else now))
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def parse_retry_headers(headers, *, now=None) -> int | None:
+    """Prefer Retry-After, then relative milliseconds, then an absolute reset epoch."""
+    if not headers:
+        return None
+    milliseconds = reset = None
+    for name, value in headers.items():
+        if not isinstance(name, str):
+            continue
+        name = name.lower()
+        if name == "retry-after":
+            delay = parse_retry_after(value, now=now)
+            if delay is not None:
+                return delay
+        elif name == "retry-after-ms":
+            milliseconds = value
+        elif name == "x-ratelimit-reset":
+            reset = value
+
+    milliseconds = _retry_text(milliseconds)
+    if milliseconds.isdecimal():
+        delay = _retry_delay(int(milliseconds) / 1000)
+        if delay is not None:
+            return delay
+    reset = _retry_text(reset)
+    if not reset.isdecimal():
+        return None
+    now = time.time() if now is None else now
+    deadline = int(reset)
+    # Only try epoch milliseconds when epoch seconds cannot fit the allowed window.
+    if deadline > now + MAX_RETRY_AFTER:
+        deadline /= 1000
+    return _retry_delay(deadline - now)
 
 
 class _InvalidToolIdentity(UpstreamProtocolError):
@@ -540,33 +597,32 @@ class ChatSSEAccumulator:
         """Consume one line and optionally return its safe, normalized live representation."""
         original = line
         line = line.strip()
-        if not line or not line.startswith("data:"):
+        bare = line.startswith("{")
+        if not bare and not line.startswith("data:"):
             return line
-        data = line[5:].strip()
+        data = line if bare else line[5:].strip()
         if data == "[DONE]":
             self.done = True
             return
-        if self.done:
-            # Preserve the historical tolerance for ignored malformed trailers,
-            # while rejecting a valid non-empty output frame after [DONE].
-            try:
-                trailing = json.loads(data)
-            except (ValueError, RecursionError):
-                return
-            if (isinstance(trailing, dict) and "choices" not in trailing
-                    and trailing.get("error") is None
-                    and not any(trailing.get(key) for key in ("content", "reasoning_content", "refusal",
-                                                              "tool_calls", "function_call"))):
-                return
-            raise UpstreamProtocolError("output after [DONE]")
         try:
             chunk = json.loads(data)
         except (ValueError, RecursionError):
+            if self.done:
+                return
             raise UpstreamProtocolError("Invalid JSON in upstream SSE") from None
         if not isinstance(chunk, dict):
             raise UpstreamProtocolError("Invalid upstream SSE object")
-        if chunk.get("error") is not None:
-            raise UpstreamResponseError(502, json.dumps(chunk).encode("utf-8"))
+        # Some upstreams answer a streaming request with a single JSON business error.
+        code = chunk.get("code", chunk.get("errCode", chunk.get("error_code")))
+        if chunk.get("error") is not None or code not in (None, 0, "0", 200, "200", "success", ""):
+            raise UpstreamFrameError(502, data.encode("utf-8"))
+        if bare:
+            raise UpstreamProtocolError("Expected an upstream SSE event")
+        if self.done:
+            if "choices" not in chunk and not any(chunk.get(key) for key in (
+                    "content", "reasoning_content", "refusal", "tool_calls", "function_call")):
+                return
+            raise UpstreamProtocolError("output after [DONE]")
         try:
             pending_terminal = stream and self._terminal_chunk is not None
             changed = self._consume_chunk(chunk, stream=stream)

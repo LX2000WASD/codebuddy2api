@@ -525,6 +525,18 @@ class ManagementEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(item["locked"], "WebUI 必须能改这一项")
         self.assertEqual(item["source"], "default")
 
+    def test_regional_account_limits_are_hot_and_independently_locked(self):
+        cn, intl = "max_inflight_per_account_cn", "max_inflight_per_account_intl"
+        response = self.patch({cn: 3, intl: 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((self.config[cn], self.config[intl]), (3, 1))
+        self.config["settings_sources"][intl] = "environment"
+        self.assertEqual(self.patch({intl: 0}).status_code, 400)
+        self.assertEqual(self.patch({cn: 0}).status_code, 200)
+        saved = self.store.snapshot()["settings"]
+        self.assertEqual((saved[cn], saved[intl]), (0, 1))
+        self.assertEqual((self.config[cn], self.config[intl]), (0, 1))
+
     def test_patch_is_persisted_and_hot_applied(self):
         response = self.patch({"max_concurrent": 1})
         self.assertEqual(response.status_code, 200, response.text)

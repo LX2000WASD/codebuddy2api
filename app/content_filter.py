@@ -19,6 +19,10 @@ def is_filter_error(raw: bytes) -> bool:
         payload = json.loads(raw)
     except (ValueError, UnicodeError, RecursionError):
         return False
+    return is_filter_payload(payload)
+
+
+def is_filter_payload(payload) -> bool:
     error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
         return False

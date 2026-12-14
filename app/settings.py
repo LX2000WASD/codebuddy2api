@@ -196,6 +196,10 @@ SCHEMA = {
                                 env="CODEBUDDY2API_UPSTREAM_KEEPALIVE"),
     "max_inflight_per_account": _item(0, "integer", "单账号在途上限（0 不限制）",
                                       env="CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT", minimum=0, maximum=10000),
+    "max_inflight_per_account_cn": _item(0, "integer", "国内站单账号在途上限（0 继承）",
+                                         env="CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN", minimum=0, maximum=10000),
+    "max_inflight_per_account_intl": _item(0, "integer", "国际站单账号在途上限（0 继承）",
+                                           env="CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL", minimum=0, maximum=10000),
     # 入站并发闸（app/inbound_limits.py 的 ConcurrencyLimitMiddleware，只作用于三个生成端点）：
     # 超限立即 503 + Retry-After: 3，错误码 concurrency_limit（不是 429）；0 不限制。
     # 热生效：每个请求到达时把当前在途数与最新上限直接比较（_admit()），调大调小都即时生效；

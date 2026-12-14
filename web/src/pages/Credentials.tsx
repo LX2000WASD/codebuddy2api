@@ -16,6 +16,7 @@ import {
   authDeadline,
   credentialHealthLabel,
   credentialState,
+  healthCauseLabel,
   needsAttention,
 } from "../credentialHealth";
 import { countdownText, useCoarseNow, useNow, useOptimisticOverrides } from "../hooks";
@@ -38,6 +39,7 @@ import {
   object,
   statusOf,
   text,
+  useCredentialHistory,
   useResource,
   type Credential,
 } from "../api";
@@ -81,8 +83,9 @@ import {
 } from "../imports";
 import { downloadFilename } from "../downloads";
 import { t as translate, useDateFormat, useT } from "../i18n";
-import { Fields, profileLabel } from "../values";
+import { Fields, eventActionLabel, profileLabel } from "../values";
 import { popoverHost, usePopover } from "../popover";
+import { Outcome, useLogDetail } from "./Logs";
 import s from "./Credentials.module.scss";
 
 function expiry(value: unknown, format: (date: Date) => string) {
@@ -774,76 +777,84 @@ function accountView(rows: Credential[], channel: ChannelKey, query: string, sta
   return { filtered: issues.concat(stopped, ready), counts, channels, sum, unlimited, unknown };
 }
 
-function RecentRequests({ identity }: { identity: string }) {
+function HealthHistory({ id }: { id: string }) {
   const t = useT();
-  const format = useDateFormat();
-  const [logs, setLogs] = useState<Record<string, unknown>[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  // Depend on scalar identity only: optimistic writes must not reissue /logs.
-  useEffect(() => {
-    const controller = new AbortController();
-    void api
-      .get("/logs?credential=" + encodeURIComponent(identity) + "&limit=8", {
-        signal: controller.signal,
-      })
-      .then(({ data }) => {
-        if (!controller.signal.aborted) setLogs(list(object(data).items));
-      })
-      .catch((err: unknown) => {
-        if (!controller.signal.aborted) setError(errorMessage(err));
-      });
-    return () => controller.abort();
-  }, [identity, attempt]);
-  const title = t("cred.recent");
+  const { dateTime } = useDateFormat();
+  const history = useCredentialHistory(id);
+  const { openDetail, detailDrawer } = useLogDetail("request");
+  const title = t("cred.history.title");
+  const listId = useId();
   return (
-    <Panel title={title}>
-      {error ? (
-        <ErrorNotice
-          message={error}
-          retry={{
-            label: t("common.retry"),
-            onClick: () => {
-              setError(null);
-              setAttempt((n) => n + 1);
-            },
-          }}
-        />
-      ) : !logs ? (
-        <Skeleton label={t("common.loading")} />
-      ) : logs.length ? (
-        <Table
-          label={title}
-          rows={logs.map((log, index) => ({ log, index }))}
-          rowKey={({ log, index }) => (typeof log.id === "string" ? log.id : String(index))}
-          columns={[
-            {
-              id: "at",
-              header: t("cred.time"),
-              cell: ({ log }) => expiry(log.started_at, format.dateTime),
-            },
-            {
-              id: "model",
-              header: t("cred.model"),
-              cell: ({ log }) => text(log.public_model ?? log.model),
-            },
-            {
-              id: "status",
-              header: t("logs.col.status"),
-              cell: ({ log }) => (
-                <Badge tone={log.outcome === "success" ? "good" : "warn"}>
-                  {text(log.status_code ?? log.outcome)}
-                </Badge>
-              ),
-            },
-            { id: "tokens", header: "Token", cell: ({ log }) => compact(log.total_tokens) },
-            { id: "credit", header: "Credit", cell: ({ log }) => metric(log.credit) },
-          ]}
-        />
-      ) : (
-        <Empty title={t("cred.noLogs")} />
-      )}
-    </Panel>
+    <>
+      <Panel
+        title={title}
+        action={
+          !history.error && (
+            <IconButton
+              icon={<Icon name="refresh" spin={history.refreshing} />}
+              label={t("cred.history.refresh")}
+              disabled={history.refreshing}
+              onClick={history.reload}
+            />
+          )
+        }
+      >
+        <p className={s.note}>{t("cred.history.scope")}</p>
+        {history.error ? (
+          <ErrorNotice
+            message={t("cred.history.failed")}
+            retry={{ label: t("common.retry"), onClick: history.reload }}
+          />
+        ) : history.loading ? (
+          <Skeleton label={t("common.loading")} />
+        ) : history.data?.length ? (
+          <ol className={s.timeline} aria-label={title}>
+            {history.data.map((item, index) => {
+              const request = item.kind === "request";
+              const heading = `${listId}-${index}`;
+              const action = request ? "cred.history.request" : eventActionLabel(item.action);
+              return (
+                <li key={`${item.kind}:${item.id}`}>
+                  <div className={s.entryTitle} id={heading}>
+                    <strong>{t(action ?? "cred.history.event")}</strong>
+                    <Outcome value={item.outcome ?? t("cred.history.noOutcome")} />
+                    <time dateTime={item.at.toISOString()}>{dateTime(item.at)}</time>
+                  </div>
+                  {item.model && <span className={s.entryModel}>{item.model}</span>}
+                  {(item.cause || item.outcome === "error") && (
+                    <strong>{healthCauseLabel(item.cause)}</strong>
+                  )}
+                  {item.status !== null && <span>HTTP {item.status}</span>}
+                  {item.upstreamCode && (
+                    <span>{t("cred.history.upstream", { code: item.upstreamCode })}</span>
+                  )}
+                  {item.retryAfter !== null && (
+                    <span>{t("cred.history.retry", { n: item.retryAfter })}</span>
+                  )}
+                  {request && (
+                    <>
+                      {item.tokens !== null && <span>{compact(item.tokens)} Token</span>}
+                      {item.credit !== null && <span>{metric(item.credit)} Credit</span>}
+                      <Button
+                        size="sm"
+                        aria-describedby={heading}
+                        // An individual account's attempt may differ from the final request result.
+                        onClick={() => openDetail({ id: item.id, model: item.model })}
+                      >
+                        {t("cred.history.detail")}
+                      </Button>
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <Empty title={t("cred.history.empty")} />
+        )}
+      </Panel>
+      {detailDrawer}
+    </>
   );
 }
 
@@ -1971,10 +1982,7 @@ export function Credentials() {
                   </div>
                 </section>
                 <Panel title={t("cred.overview")}>{renderUsage(liveDetail)}</Panel>
-                <RecentRequests
-                  key={liveDetail.id}
-                  identity={text(liveDetail.account_key ?? liveDetail.id)}
-                />
+                <HealthHistory key={liveDetail.id} id={liveDetail.id} />
               </>
             )}
             {detail.tab === "credits" && (

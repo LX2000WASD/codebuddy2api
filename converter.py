@@ -94,10 +94,11 @@ from app.observability import (observe_recovery, observe_route, observe_stream_m
                                observe_nested)
 from app.credential_io import (CredentialFileError, read_import_file, atomic_write_credential,
                                credential_file_lock)
+from app.upstream_errors import AccessCircuit, MODEL_FORBIDDEN_CODES, classify, diagnostic_from_payload
 from app.upstream_io import (ChatSSEAccumulator, EmptyResponseError, LEGACY_MAX_ATTEMPTS,
-                             StreamOutputBudget, UpstreamHTTPError, UpstreamProtocolError,
-                             UpstreamResponseError, UpstreamTimeout, open_backend_stream,
-                             parse_retry_after, read_bounded_error)
+                            StreamOutputBudget, UpstreamFrameError, UpstreamHTTPError, UpstreamProtocolError,
+                            UpstreamResponseError, UpstreamTimeout, open_backend_stream,
+                            parse_retry_headers, read_bounded_error)
 from app.inference_resources import (AccountCapacity, InferenceResourcesMiddleware, inference_lifespan,
                                      request_resources, release_credential)
 from app.request_context import SessionIdentifierError, build_attempt_headers, current_context, session_conversation_id
@@ -381,7 +382,7 @@ class CredentialManager:
         except Exception as e:
             raise RuntimeError(f"刷新 token 网络失败：{e}")
         if data.get("code") != 0 or not data.get("data"):
-            code, msg, body = _diagnostic_from_payload(data)
+            code, msg, body = diagnostic_from_payload(data)
             raise TokenRefreshRejected(f"刷新 token 失败：{data.get('msg', data)}",
                                        code=code, msg=msg, body=body)
         new_auth = dict(data["data"])
@@ -474,14 +475,7 @@ CRED_COOLDOWN = 300         # Credential cooldown in seconds
 RESTRICTED_REST = 2 * 3600  # WorkBuddy account restrictions rest for two hours.
 MODEL_COOLDOWN = 600        # Model cooldown when a 429 omits reset time
 MODEL_COOLDOWN_MAX = 86400  # Maximum model cooldown in seconds
-UPSTREAM_BODY_AUDIT_LIMIT = 256 * 1024  # Bounded upstream error JSON kept per failed attempt.
-RESTRICTED_CODES = frozenset({"11140"})  # Upstream account-restriction codes; disable, never requeue.
 RESTRICTED_REASON = "上游限制 11140"
-MODEL_RESTRICTED_CODES = frozenset({"11148"})
-MODEL_SCOPED_ERROR_CODES = frozenset({"11102", "11129", "11134", "11150", "11158"})
-# 11102 keeps its dedicated console-confirmed model failover.
-NO_FAILOVER_UPSTREAM_CODES = (RESTRICTED_CODES | MODEL_RESTRICTED_CODES
-                              | (MODEL_SCOPED_ERROR_CODES - {"11102"}) | {"11128"})
 MODEL_RESTRICTION_COOLDOWN = 30 * 60
 FRESH_401_LIMIT = 3         # Fresh-token 401s inside the window before auto-disable
 FRESH_401_WINDOW = 3600     # Sliding window for fresh-token 401 counting
@@ -489,70 +483,8 @@ REFRESH_REJECT_LIMIT = 3    # Consecutive business refresh rejections before aut
 REFRESH_REJECT_WINDOW = 3600  # Rejections further apart than this are not consecutive
 MODEL_SITE_BLOCK_S = 6 * 3600      # Initial unsupported-model backoff
 MODEL_SITE_BLOCK_MAX_S = 24 * 3600  # Maximum unsupported-model backoff
-# An unsupported model must be routed to a different backend.
-MODEL_NOT_SERVABLE_CODES = frozenset({"11102"})
-_NOT_SERVABLE_MSG = re.compile(r"service info not found|model .{0,80}not (?:found|supported)", re.I)
-# A plan-permission rejection: the backend serves the model, this account's plan may not use
-# it. The verdict is per account, not per backend, so its negative cache is account-scoped and
-# the request moves on to the next account, whose plan may well be allowed. The message
-# pattern is deliberately narrow: a broad "not allowed" would swallow ordinary request errors.
-MODEL_FORBIDDEN_CODES = frozenset({"11158"})
-_MODEL_FORBIDDEN_MSG = re.compile(r"is not allowed for (?:user type|this account|your )", re.I)
-# 上游准入队列满（渠道级容量信号，非账号配额）：6021 / queue.full。
-# 识别只看响应体开头 QUEUE_FULL_HEAD 字节，命中后既不冷却账号也不写模型软冷却，
-# 而是按 503 + 短退避回给客户端并保留换号机会（见 _check_upstream_status）。
-QUEUE_FULL_CODES = frozenset({"6021"})
-_QUEUE_FULL_MSG = re.compile(r"queue[\s._-]*full", re.I)
-_QUEUE_FULL_BYTES = re.compile(rb"queue[\s._-]*full", re.I)
-QUEUE_FULL_HEAD = 512          # 识别只读响应体前 512 字节（超出部分不解析、不扫描）
-# 国际站 2026-10-23 实测：同一请求体在 A 账号 403 + code 11140（"request illegal"），换 B 账号
-# 同秒 200（运维档案 28 篇）。这是上游对账号的风控判定，不是凭证失能：若按认证失败计数，一次
-# 风控波会让整池账号在 3 连击后各禁 1 小时。处置分三层：① 短冷却（避免同一秒反复挑到它）；
-# ② 推理链路命中即持久停权（note_restriction，只能人工/探活释放）；③ 该判定不换号重放——
-# 换号只是把同一个判定摊到更多账号上，还会掩盖停权是否生效。
-REQUEST_ILLEGAL_CODES = frozenset({"11140"})
-_REQUEST_ILLEGAL_MSG = re.compile(r"request\s+illegal", re.I)
-# 同一判定的另一套口径：部分 403 只在 displayMsg 里写「账号存在异常行为 / restricted due to
-# unusual activity」。它同样指向账号而非请求，所以并进这一条判据；只扫响应体开头（同
-# QUEUE_FULL_HEAD 的成本约束），也不采信 actions 之类的可执行动作字段。
-_RESTRICTED_BYTES = re.compile(
-    "账号存在异常行为|restricted\\s+due\\s+to\\s+unusual\\s+activity".encode("utf-8"), re.I)
-# 写进控制库的原因串：管理面据此把「上游限制」与「人工停用」分开显示。
-UPSTREAM_RESTRICTED_REASON = "上游判定账号受限（HTTP 403 / code 11140）"
-
-
-def _is_request_illegal(raw: bytes, status: int) -> bool:
-    """Whether a 403 body is the upstream "request illegal / account restricted" verdict.
-
-    The verdict is about the account, not about the credential being broken, so it is read
-    from the business code and the wording only: a 403 that carries neither stays a plain
-    authentication failure.
-    """
-    if status != 403 or not raw:
-        return False
-    fields = _error_fields(raw)
-    if fields:
-        code, msg = fields
-        if code in REQUEST_ILLEGAL_CODES or bool(_REQUEST_ILLEGAL_MSG.search(msg)):
-            return True
-    return bool(_RESTRICTED_BYTES.search(raw[:QUEUE_FULL_HEAD]))
-
-
-def _restriction_evidence(raw: bytes, status: int) -> str:
-    """Log-safe evidence for a restriction verdict: status, business code and wording only.
-
-    Stored next to the restriction so an operator can tell a genuine 11140 from a body that
-    merely looked like one. Request bodies, headers and tokens never enter it.
-    """
-    fields = _error_fields(raw)
-    code, msg = fields if fields else ("", "")
-    parts = [f"HTTP {status}"] + ([f"code={code}"] if code else []) + ([msg[:120]] if msg else [])
-    return sanitize_log_text(" ".join(parts), 200)
-
-
-QUEUE_FULL_STATUS = frozenset({429, 503})   # 上游表达「排队满」的两种传输形态
-QUEUE_FULL_STATUS_CODE = 503   # 对客户端暴露的语义：服务端容量不足，而不是本账号限流
-QUEUE_FULL_RETRY_AFTER = 5     # 客户端退避：足够短，不放大上游压力
+UPSTREAM_RESTRICTED_REASON = "上游判定账号受限"
+QUEUE_FULL_RETRY_AFTER = 5
 CRED_REFRESH_MARGIN = 600   # Proactive refresh margin in seconds
 CRED_KEEPALIVE_S = 24 * 3600   # Maximum idle interval before refreshing
 CRED_KEEPALIVE_RETRY_S = 3600  # Keepalive retry interval, independent of expiry retries
@@ -586,142 +518,6 @@ def session_key(payload: dict) -> str | None:
 # 文案未标时区时按东八区解释（中文形态来自国内站，实测不带 UTC 标记）。
 # 解析结果可信区间：已过期超过 1 分钟、或超过 30 天，都视为不可信并退回兜底冷却。
 
-
-
-def _error_fields(raw: bytes):
-    """Read the code and message a JSON error body carries, ignoring incidental occurrences.
-
-    Returns (code, msg), either of which may be empty, or None when the body is not a JSON
-    object. Only dedicated fields are read: an ID that happens to contain "11102" must not
-    be mistaken for an error code.
-    """
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeError, RecursionError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    nodes = [payload]
-    inner = payload.get("error")
-    if isinstance(inner, dict):
-        nodes.append(inner)
-    code = msg = ""
-    for node in nodes:
-        for key in ("code", "errCode", "error_code"):
-            value = node.get(key)
-            if value is not None and str(value).strip():
-                code = code or str(value).strip()
-        for key in ("msg", "message"):
-            value = node.get(key)
-            if isinstance(value, str) and value.strip():
-                msg = msg or value.strip()
-    return code, msg
-
-
-def _parse_not_servable(raw: bytes, status: int):
-    """Recognize unsupported-model errors from code/message fields, excluding incidental IDs."""
-    if status not in (400, 404) or not raw:
-        return None
-    fields = _error_fields(raw)
-    if fields is None:
-        return None
-    code, msg = fields
-    if not code and not msg:
-        return None
-    if code in MODEL_FORBIDDEN_CODES or _MODEL_FORBIDDEN_MSG.search(msg):
-        # Checked before the unsupported-model branch: a plan rejection says the model exists
-        # but this account may not use it, which is a different verdict with a different cache.
-        return code or "11158", msg[:200]
-    if code in MODEL_NOT_SERVABLE_CODES or _NOT_SERVABLE_MSG.search(msg):
-        return code or "11102", msg[:200]
-    return None
-
-
-def _is_model_forbidden(raw: bytes, status: int) -> bool:
-    """Whether this response is a plan-permission rejection rather than a request error.
-
-    Only this narrow class may widen failover to HTTP 400. Every other 400 is a deterministic
-    request error (bad parameters, malformed tools) that must be surfaced untouched instead of
-    being replayed against every account in the pool. The check is intentionally independent
-    of _parse_not_servable's status window: failover must reach the same verdict for the same
-    body no matter which branch produced the error.
-    """
-    if status != 400 or not raw:
-        return False
-    fields = _error_fields(raw)
-    if fields is None:
-        return False
-    code, msg = fields
-    return code in MODEL_FORBIDDEN_CODES or bool(_MODEL_FORBIDDEN_MSG.search(msg))
-
-
-def _parse_queue_full(raw: bytes, status: int):
-    """Recognize upstream admission-queue rejections (6021 / queue.full) as capacity signals.
-
-    The upstream queue being full says nothing about the account's health or quota, so this
-    must be classified before the account-level 429 path. Parsing is deliberately defensive:
-    a raising or unbounded parse would sit in front of every 429, so every failure mode falls
-    through to the existing account-level handling instead of propagating.
-    """
-    if status not in QUEUE_FULL_STATUS or not raw:
-        return None
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeError, RecursionError):
-        payload = None
-    code = msg = ""
-    if isinstance(payload, dict):
-        nodes = [payload]
-        inner = payload.get("error")
-        if isinstance(inner, dict):
-            nodes.append(inner)
-        for node in nodes:
-            for key in ("code", "errCode", "error_code"):
-                value = node.get(key)
-                if value is not None and str(value).strip():
-                    code = code or str(value).strip()
-            for key in ("msg", "message"):
-                value = node.get(key)
-                if isinstance(value, str) and value.strip():
-                    msg = msg or value.strip()
-    # Bodies that are not JSON (or are truncated JSON) still count when the marker is in
-    # the head; only the head is scanned so a pathological body cannot drive the scan.
-    if (code in QUEUE_FULL_CODES or _QUEUE_FULL_MSG.search(msg[:QUEUE_FULL_HEAD])
-            or _QUEUE_FULL_BYTES.search(raw[:QUEUE_FULL_HEAD])):
-        return code or "6021", msg[:200]
-    return None
-
-def _diagnostic_from_payload(payload):
-    """Extract (code, msg, bounded body) from an upstream JSON payload, for audit only."""
-    if not isinstance(payload, dict):
-        return None, None, None
-    # The nested error envelope carries the business verdict; a generic outer
-    # code (e.g. "error") must not mask a terminal nested code such as 11140.
-    inner = payload.get("error")
-    nodes = [inner] if isinstance(inner, dict) else []
-    nodes.append(payload)
-    code = msg = ""
-    for node in nodes:
-        for key in ("code", "errCode", "error_code"):
-            value = node.get(key)
-            if value is not None and str(value).strip():
-                code = code or str(value).strip()
-        for key in ("msg", "message"):
-            value = node.get(key)
-            if isinstance(value, str) and value.strip():
-                msg = msg or value.strip()
-    return (code[:64] or None), (msg[:256] or None), (format_log_body(payload, UPSTREAM_BODY_AUDIT_LIMIT) or None)
-
-
-def _upstream_diagnostic(raw: bytes):
-    """Extract the business code, message and bounded JSON body from an upstream error."""
-    if not raw:
-        return None, None, None
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeError, RecursionError):
-        return None, None, None
-    return _diagnostic_from_payload(payload)
 
 
 class TokenRefreshRejected(RuntimeError):
@@ -758,6 +554,7 @@ class CredentialPool:
                  blocks_path: Path | None = None, cooldowns_path: Path | None = None, *, state_store=None):
         self._lock = threading.RLock()
         self._entries: list[dict] = []   # {id, cm, fail_until}
+        self.access_circuit = AccessCircuit()
         self._sticky: "OrderedDict[str, tuple[str, float]]" = OrderedDict()
         self._model_fail: dict[tuple[str, str], float] = {}  # Per-credential/model 429 expiry
         # Keep unsupported-model backoff isolated by backend and model.
@@ -1757,6 +1554,18 @@ class CredentialPool:
     def _capacity_key(entry):
         return entry.get("account_key") or entry["id"]
 
+    # Resolve by credential, not by the optional region filter: one pick can span both sites.
+    _capacity_keys = {profile: f"max_inflight_per_account_{profile_region(profile)}"
+                      for profile in PROFILE_ENDPOINTS}
+
+    @classmethod
+    def _capacity_limit(cls, profile):
+        key = cls._capacity_keys.get(profile)
+        return (key and CONFIG.get(key)) or CONFIG.get("max_inflight_per_account", 0)
+
+    def _has_capacity(self, entry):
+        limit = self._capacity_limit(self._entry_profile(entry))
+        return not limit or self._capacity.count(self._capacity_key(entry)) < limit
 
     def pick(self, skey: str | None, model: str | None = None, *, region=None,
              tried=(), with_capacity=False, requirements=None, policy=None) -> CredentialManager | None:
@@ -1783,11 +1592,12 @@ class CredentialPool:
                 candidates = [entry for entry, failures in checked if not failures]
                 if not candidates:
                     raise model_capabilities.capability_error([failure for _, failures in checked for failure in failures])
-            limit = CONFIG.get("max_inflight_per_account", 0)
-            if with_capacity and limit:
+            if with_capacity and (CONFIG.get("max_inflight_per_account")
+                                  or CONFIG.get("max_inflight_per_account_cn")
+                                  or CONFIG.get("max_inflight_per_account_intl")):
                 free = self._model_free(candidates[0], model)
                 candidates = [entry for entry in candidates if self._model_free(entry, model) == free
-                              and self._capacity.count(self._capacity_key(entry)) < limit]
+                              and self._has_capacity(entry)]
                 if not candidates:
                     perf_metrics.inc("capacity_acquire_failures")
                     raise self._capacity_error()
@@ -1868,7 +1678,7 @@ class CredentialPool:
                             continue
                     if with_capacity:
                         lease = self._capacity.acquire(self._capacity_key(entry),
-                            CONFIG.get("max_inflight_per_account", 0), cm, generation)
+                                                       self._capacity_limit(profile), cm, generation)
                         if lease is None:
                             perf_metrics.inc("capacity_acquire_failures")
                             capacity_race = True
@@ -1980,11 +1790,13 @@ class CredentialPool:
         with self._lock, (cm._lock if generation is not None else nullcontext()):
             if not self._lease_matches(cm, generation):
                 return
-            # Fusion: duration 仅由认证失败阈值路径传入（长禁用），其余保持默认短熔断。
             seconds = float(duration) if duration else CRED_COOLDOWN
             for e in self._entries:
                 if e["cm"] is cm:
-                    e["fail_until"] = time.time() + seconds
+                    until = time.time() + seconds
+                    if e.get("fail_until", 0) >= until:
+                        return
+                    e["fail_until"] = until
                     e["last_error"] = sanitize_log_text(reason, 256)
                     e["last_failure_at"] = time.time()
                     persisted |= self._remember_credential(e, e["last_error"]) is not None
@@ -2026,15 +1838,6 @@ class CredentialPool:
         _log(f"[cred] 传输层连败出池 {seconds:g}s @ {name}")
         return True
 
-    def note_transport_ok(self, cm: CredentialManager | None) -> None:
-        """成功一次即清零传输连败计数；出池状态不提前解除，到期自动恢复。"""
-        if cm is None:
-            return
-        with self._lock:
-            entry = next((e for e in self._entries if e["cm"] is cm), None)
-            if entry is not None:
-                self._transport_fails.pop(entry["id"], None)
-
     def _transport_penalty_active(self, entry) -> bool:
         """出池未到期则为真；过期键惰性忽略（不主动清理，留下到期时间供诊断查看）。"""
         until = self._transport_penalty.get(entry["id"])
@@ -2042,7 +1845,7 @@ class CredentialPool:
 
     def note_status(self, cm: CredentialManager | None, status: int,
                     model: str | None = None, raw: bytes = b"", *, generation=None, retry_after=None,
-                    channel_fallback=False, source: str = "inference"):
+                    channel_fallback=False, source: str = "inference", verdict=None):
         """Apply credential-wide auth cooldowns, per-model 429 cooldowns and backend/model backoff.
 
         source names the chain that saw the failure. Only the inference path may park an
@@ -2052,49 +1855,34 @@ class CredentialPool:
         """
         if cm is None:
             return
-        code, _, body = _upstream_diagnostic(raw or b"")
-        # Model-scoped codes say nothing about the account, so they must not penalize it: only
-        # the per-account plan verdict (11158) is recorded, as a model block for that account.
-        if (code in MODEL_SCOPED_ERROR_CODES
-                and code not in MODEL_NOT_SERVABLE_CODES
-                and code not in MODEL_FORBIDDEN_CODES):
-            return
-
-        not_servable = _parse_not_servable(raw, status) if model else None
-        if not_servable:
-            if channel_fallback:
-                # The console catalog is this account's detour, so its rejection must not block the
-                # shared domestic endpoint for accounts that still reach v2.
-                self._cool_model(cm, model, time.time() + MODEL_COOLDOWN, generation=generation,
-                                 reason=f"console {not_servable[0]}")
-            else:
-                self.note_not_servable(cm, model, code=not_servable[0], msg=not_servable[1], generation=generation)
-            return
-        if code in MODEL_SCOPED_ERROR_CODES:
-            return
-        if code in MODEL_RESTRICTED_CODES:
-            self._note_error_body(cm, body, generation=generation)
-            if model:
+        verdict = verdict or classify(status, raw)
+        code, body = verdict.code, verdict.body
+        if verdict.kind == "model":
+            if not model:
+                return
+            if code == "11148":
+                self._note_error_body(cm, body, generation=generation)
                 self._cool_model(cm, model, time.time() + MODEL_RESTRICTION_COOLDOWN,
                                  generation=generation, reason=f"上游模型限制 {code}")
+            elif verdict.model_code:
+                if channel_fallback:
+                    # An alternate endpoint's catalog says nothing about the primary one.
+                    self._cool_model(cm, model, time.time() + MODEL_COOLDOWN, generation=generation,
+                                     reason=f"console {verdict.model_code}")
+                else:
+                    self.note_not_servable(cm, model, code=verdict.model_code,
+                                           msg=(verdict.message or "")[:200], generation=generation)
             return
-        if status in (401, 403):
-            if _is_request_illegal(raw, status):
-                # 上游判「request illegal / 账号受限」：凭证本身还能认证（credits 刷新仍成功），
-                # 但推理端点已拒绝它。短冷却保留（避免同一秒反复挑到它），推理链路上再升级为
-                # 持久停权；不累加 auth_fails —— 否则一次风控波就禁用整池 1 小时。
-                self.cooldown(cm, reason="upstream request illegal (HTTP 403)",
-                              generation=generation,
-                              duration=CONFIG.get("request_illegal_cooldown_s", 60))
-                # Keep the bounded upstream body on the entry for the credential tooltip; the
-                # durable verdict itself goes to the control store below.
-                self._note_error_body(cm, body, generation=generation)
-                if source == "inference":
-                    self.note_restriction(cm, evidence=_restriction_evidence(raw, status),
-                                          generation=generation)
-                return
-            # Fusion: 认证类错误连续 N 次才禁用（默认 3）——单次 401/403 可能只是抖动，
-            # 连续失败才是账号失能的证据；refresh/chat 成功或手工清零计数。
+        if verdict.kind == "restriction":
+            self.cooldown(cm, reason="上游判定账号受限", generation=generation,
+                          duration=CONFIG.get("request_illegal_cooldown_s", 60))
+            self._note_error_body(cm, body, generation=generation)
+            if source == "inference":
+                origin = "HTTP 200 业务错误" if status == 200 else f"HTTP {status}"
+                evidence = f"{origin} code={code or '-'} {verdict.message or '账号异常限制提示'}"
+                self.note_restriction(cm, evidence=sanitize_log_text(evidence, 200), generation=generation)
+            return
+        if verdict.kind == "auth":
             threshold = max(1, int(CONFIG.get("auth_fail_threshold", 3) or 3))
             count, disable = 0, False
             with self._lock, (cm._lock if generation is not None else nullcontext()):
@@ -2118,30 +1906,26 @@ class CredentialPool:
             else:
                 self.cooldown(cm, reason=f"backend HTTP {status}", generation=generation)
             return
-        if status == 400 and is_channel_check_error(raw):
-            # Channel refusal is request-scoped. The chat caller may already have tried /console;
-            # neither endpoint is evidence that this account should leave the routing pool.
+        if verdict.kind not in ("rate_limit", "model_busy", "quota"):
             return
-        # 上游准入队列满（6021 / queue.full）是渠道级容量信号，不是本账号的配额证据：
-        # 拦在 429 分支之前，既不写 _model_fail 也不熔断账号，让调用方换号后按 503 短退避
-        # 回给客户端（见 _check_upstream_status）。漏掉这一层，池里每个账号各撞一次就会
-        # 把该模型对全池下线 MODEL_COOLDOWN 秒。
-        if _parse_queue_full(raw, status):
-            _log(f"[cred] 上游排队已满（HTTP {status} queue.full）@ {Path(cm.path).name}，按渠道容量信号处理")
-            return
-        if status != 429 or not model:
+        if not model and verdict.kind != "quota":
             return
         now = time.time()
-        if retry_after is not None:
-            until = now + retry_after
-        else:
+        if retry_after is None:
             reset = _parse_reset_time(raw)
-            until = reset if reset is not None and reset > now else now + float(
-                CONFIG.get("model_cooldown_s", MODEL_COOLDOWN) or MODEL_COOLDOWN)
-        # Fusion: 429 冷却上限可配置（默认 MODEL_COOLDOWN_MAX），用于给「越重试越冷」封顶。
-        self._cool_model(cm, model, min(until, now + float(
-            CONFIG.get("model_cooldown_max_s", MODEL_COOLDOWN_MAX) or MODEL_COOLDOWN_MAX)),
-            generation=generation, reason="HTTP 429")
+            default = float(CONFIG.get("model_cooldown_s", MODEL_COOLDOWN) or MODEL_COOLDOWN)
+            if verdict.kind == "model_busy":
+                default = min(default, 60)
+            retry_after = reset - now if reset is not None and reset > now else default
+        delay = min(retry_after, float(CONFIG.get("model_cooldown_max_s", MODEL_COOLDOWN_MAX)
+                                       or MODEL_COOLDOWN_MAX))
+        if verdict.kind == "quota":
+            # A credit balance is shared across models. It is not an authentication failure.
+            if delay > 0:
+                self.cooldown(cm, reason="上游账号额度不足（14018）", generation=generation, duration=delay)
+            return
+        self._cool_model(cm, model, now + delay, generation=generation,
+                         reason="上游模型繁忙" if verdict.kind == "model_busy" else "上游限流")
 
     def _cool_model(self, cm, model: str, until: float, *, generation=None, reason: str = ""):
         """Cool one model on one credential, never shortening an existing cooldown."""
@@ -2175,13 +1959,7 @@ class CredentialPool:
 
     def note_restriction(self, cm: CredentialManager | None, *, evidence: str = "",
                          generation=None):
-        """上游判定账号受限（HTTP 403 / 11140）：持久停权。
-
-        与控制库的 enabled=false 是同一件事：路由、四条自动化链和管理面都读这一个状态，
-        进程重启、token 刷新、阵容重载都不会把它放回池子。释放只有两条路径——人工
-        （reset_cooldowns_for / 管理面重新启用）与探活成功——没有任何时间自动释放。
-        写失败只记日志、不掩盖上游错误（与控制库写入的既有口径一致）。
-        """
+        """Persist a confirmed restriction until manual release or a successful probe."""
         if cm is None:
             return
         store = CONFIG.get("control_store")
@@ -2190,20 +1968,19 @@ class CredentialPool:
                 return
             entry = next((e for e in self._entries if e["cm"] is cm), None)
             identity = entry.get("account_key") if entry else None
-            name = Path(cm.path).name
         if not identity:
-            _log(f"[cred] 上游 403/11140 无法停权：账号指纹缺失 @ {name}")
+            _log("[cred] 无法记录上游停权：账号指纹缺失")
             return
         if store is None:
-            _log(f"[cred] 上游 403/11140 无法停权：控制库未就绪 @ {name}")
+            _log("[cred] 无法记录上游停权：控制库未就绪")
             return
         try:
             changed = store.set_restricted(identity, reason=UPSTREAM_RESTRICTED_REASON, evidence=evidence)
         except Exception as error:
-            _log(f"[cred] 上游 403/11140 停权写入失败 @ {name}: {type(error).__name__}")
+            _log(f"[cred] 上游停权写入失败: {type(error).__name__}")
             return
         if changed:
-            _log(f"[cred] 账号停权（上游 403/11140，需人工或探活释放）: {identity[:12]}… | {evidence}")
+            _log(f"[cred] 上游判定账号受限（需人工或探活释放）: {identity[:12]}…")
 
     def model_cooldown_until(self, model: str | None, *, region=None) -> float | None:
         """Return the earliest reset only when all healthy credentials are cooling down."""
@@ -2239,22 +2016,24 @@ class CredentialPool:
              f"(第 {row.get('hits')} 次){' | ' + msg[:80] if msg else ''}")
         return until
 
-    def note_model_ok(self, cm, model: str) -> bool:
-        """Clear model backoff immediately after a successful backend response."""
+    def note_model_ok(self, cm, model: str, *, generation=None) -> bool:
+        """Only a validated completion on this lease can clear failure counters."""
         if not model:
             return False
-        entry = next((e for e in self._entries if e["cm"] is cm), None)
-        # Fusion: chat 成功即账号可用的最强证据，连续认证失败计数归零；
-        # 传输层连败同样清零（出池状态到期自动解除，不提前恢复）。
-        if entry is not None:
-            with self._lock:
-                self._auth_fails.pop(entry["id"], None)
-                self._transport_fails.pop(entry["id"], None)
-        # A success proves the backend serves this model and this account may use it, so it
-        # lifts both namespaces a rejection could have written.
-        cleared = [self._blocks.clear(key, _block_model(model)) for key in
-                   (self._model_guard_keys(entry) if entry else ())]
-        return any(cleared)
+        with self._lock, (cm._lock if generation is not None else nullcontext()):
+            if not self._lease_matches(cm, generation):
+                return False
+            entry = self._index_cm.get(cm)
+            if entry is None:
+                return False
+            self._auth_fails.pop(entry["id"], None)
+            self._transport_fails.pop(entry["id"], None)
+            keys = self._model_guard_keys(entry)
+        # Both namespaces must be cleared; never short-circuit after the first one.
+        cleared = False
+        for key in keys:
+            cleared |= self._blocks.clear(key, _block_model(model))
+        return cleared
 
     def model_block_until(self, model: str | None, *, region=None) -> float | None:
         """Return a retry time only when every potential backend has confirmed backoff."""
@@ -2484,7 +2263,7 @@ class CredentialPool:
             for e in self._entries:
                 s: dict = {"auth_file": e["id"], "healthy": self._healthy(e),
                            "in_flight": self._capacity.count(self._capacity_key(e)),
-                           "max_in_flight": CONFIG.get("max_inflight_per_account", 0),
+                           "max_in_flight": self._capacity_limit(self._entry_profile(e)),
                            # Fusion: 暂停与连续认证失败计数，供管理面/诊断展示。
                            "paused": self._paused(e), "auth_fails": self._auth_fails.get(e["id"], 0),
                       "transport_fails": self._transport_fails.get(e["id"], 0),
@@ -2583,7 +2362,7 @@ def _background_restriction_code(value):
     for node in nodes:
         if isinstance(node, dict):
             code = node.get("code")
-            if code is not None and str(code) in RESTRICTED_CODES:
+            if str(code) == "11140":
                 return str(code)
     return None
 
@@ -3556,14 +3335,15 @@ def _sync_account(pool, ledger, entry, *, checkin, failed):
 LEASE_INTERVAL_S = 30  # Running-instance heartbeat; offline tools treat older leases as stale.
 
 
-def _lease_loop(store) -> None:
-    """Refresh the running-instance lease without touching the settings revision."""
-    while True:
-        time.sleep(LEASE_INTERVAL_S)
+def _lease_loop(store, stop) -> None:
+    """Refresh offline status; directory ownership never depends on the clock."""
+    import sqlite3
+    while not stop.wait(LEASE_INTERVAL_S):
         try:
             store.heartbeat_service_lease()
-        except Exception:
-            pass
+        except sqlite3.Error as error:
+            if not stop.is_set():
+                _log(f"[lease] 服务心跳写入失败：{type(error).__name__}")
 
 
 def _housekeeper_loop(pool: CredentialPool, ledger) -> None:
@@ -3679,6 +3459,7 @@ CONFIG: dict = {"api_key": "", "cred": None, "log_path": None, "ledger": None,
                 # --max-concurrent CLI default; tests pin all three against each other.
                 "max_collect_bytes": 8 * 1024 * 1024, "max_concurrent": 64,
                 "upstream_keepalive": False, "max_inflight_per_account": 0,
+                "max_inflight_per_account_cn": 0, "max_inflight_per_account_intl": 0,
                 "request_context_mode": "legacy",
                 "stream_mode": "compatible", "model_capability_guard": True,
                 "responses_projection_mode": "balanced", "responses_projection_max_bytes": 40000,
@@ -3936,21 +3717,20 @@ def _route_chat(payload, body, rid, *, tried=()):
 
 
 def _note_cred_model_ok(cred, model: str | None) -> None:
-    """Clear backend/model backoff after an upstream HTTP 200 response."""
     pool = CONFIG.get("cred_pool")
     if pool is not None and cred is not None and model:
-        cm = cred[0] if isinstance(cred, tuple) else cred
-        pool.note_model_ok(cm, model)
+        cm, generation = cred if isinstance(cred, tuple) else (cred, None)
+        pool.note_model_ok(cm, model, generation=generation)
 
 
 def _note_cred_status(cred, status: int, model: str | None = None, raw: bytes = b"", *, retry_after=None,
-                      from_channel_fallback=False):
+                      from_channel_fallback=False, verdict=None):
     """Record generation-scoped authentication, quota and unsupported-model failures."""
     pool = CONFIG.get("cred_pool")
     if pool is not None and cred is not None:
         cm, generation = cred if isinstance(cred, tuple) else (cred, None)
         pool.note_status(cm, status, model=model, raw=raw, generation=generation, retry_after=retry_after,
-                         channel_fallback=from_channel_fallback)
+                         channel_fallback=from_channel_fallback, verdict=verdict)
 
 
 
@@ -3960,20 +3740,6 @@ def _note_cred_transport_failure(cred) -> None:
     if pool is not None and cred is not None:
         cm = cred[0] if isinstance(cred, tuple) else cred
         pool.note_transport_failure(cm)
-
-
-def _note_cred_transport_ok(cred) -> None:
-    """Clear the transport-level fail counter after an upstream response arrives.
-
-    The counterpart to _note_cred_transport_failure: without it the counter only
-    ever grew, so a credential that recovered would still drift toward the
-    demotion threshold. A penalty already in force is not lifted early — it
-    expires on its own (see CredentialPool.note_transport_ok).
-    """
-    pool = CONFIG.get("cred_pool")
-    if pool is not None and cred is not None:
-        cm = cred[0] if isinstance(cred, tuple) else cred
-        pool.note_transport_ok(cm)
 
 
 def _note_cred_cost(cred, model: str | None, usage) -> None:
@@ -5080,7 +4846,7 @@ def list_models(request: Request, authorization: Optional[str] = Header(default=
 
 EMBEDDING_TIMEOUT = 60.0
 EMBEDDING_MAX_INFLIGHT_PER_ACCOUNT = 16
-_EMBEDDING_ROUTE_REFUSED = re.compile(r"route config not found|model .{0,80}(?:not found|not supported|not served)", re.I)
+_AUX_ROUTE_REFUSED = re.compile(r"route config not found|model .{0,80}(?:not found|not supported|not served)", re.I)
 
 
 def embedding_model_details() -> list:
@@ -5178,15 +4944,17 @@ def _embedding_cred_for(model, tried=(), *, kind="embedding"):
         "message": f"{kind} 账号暂时不可用，请稍后重试", "type": "service_unavailable"}})
 
 
-def _embedding_replayable(error) -> bool:
-    if isinstance(error, UpstreamHTTPError):
-        code = _upstream_diagnostic(error.raw)[0]
-        if error.status in (400, 404):
-            raw = error.raw.decode("utf-8", "replace") if error.raw else ""
-            return (_parse_not_servable(error.raw, error.status) is not None
-                    or bool(_EMBEDDING_ROUTE_REFUSED.search(raw)))
-        return error.status in (401, 403, 429) and code not in NO_FAILOVER_UPSTREAM_CODES
-    return isinstance(error, REPLAYABLE_TRANSPORT)
+def _aux_replayable(error) -> bool:
+    """Paid auxiliary calls can only replay connection failures or explicit refusals."""
+    if not isinstance(error, UpstreamHTTPError):
+        return isinstance(error, REPLAYABLE_TRANSPORT)
+    verdict = error.verdict
+    if verdict.terminal:
+        return False
+    if error.status in (400, 404):
+        return verdict.model_code is not None or (
+            verdict.kind != "model" and bool(_AUX_ROUTE_REFUSED.search(verdict.message or "")))
+    return error.status in (401, 403, 429) and verdict.kind != "model"
 
 
 async def _embedding_call(body, rid, *, model, public_model, encoding, expected_count,
@@ -5212,23 +4980,16 @@ async def _embedding_call(body, rid, *, model, public_model, encoding, expected_
             async with _backend_stream(url, headers, upstream_body, timeout=EMBEDDING_TIMEOUT,
                                        rid=rid, model_name="embeddings") as response:
                 if response.status_code != 200:
-                    raw = await read_bounded_error(response)
-                    code, message, error_body = _upstream_diagnostic(raw)
-                    observe_attempt("upstream_error", status_code=response.status_code,
-                                    upstream_code=code, upstream_msg=message)
-                    if response.status_code in (401, 403, 429) or (response.status_code == 404 and not use_codebase):
-                        _note_cred_status(cred, response.status_code, model=model, raw=raw,
-                                          retry_after=parse_retry_after(response.headers.get("Retry-After")))
-                    raise UpstreamHTTPError(
-                        response.status_code, raw,
-                        retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                    _check_upstream_status(response.status_code, await read_bounded_error(response),
+                                           cred, model, headers=response.headers, request_headers=headers,
+                                           scope="codebase" if use_codebase else "embedding")
                 raw = await response.aread()
             try:
                 result = embeddings.parse_reply(
                     json.loads(raw.decode("utf-8", "replace")), public_model, encoding, expected_count)
             except embeddings.EmbeddingUpstreamError as error:
                 observe_failure("embedding_upstream_refused")
-                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                _record_upstream_error(200, raw, cred, model, request_headers=headers, scope="envelope")
                 raise HTTPException(status_code=502, detail={"error": {
                     "message": f"上游 embedding 接口返回错误 {error.upstream_code}：{error.message}",
                     "type": "upstream_error", "upstream_code": error.upstream_code}}) from None
@@ -5240,7 +5001,8 @@ async def _embedding_call(body, rid, *, model, public_model, encoding, expected_
             status, raw = _upstream_failure(error, "embeddings", t0, rid)
             if use_codebase and model == embeddings.MODEL_ID and (
                     isinstance(error, httpx.ConnectError)
-                    or (isinstance(error, UpstreamHTTPError) and error.status in (404, 501))):
+                    or (isinstance(error, UpstreamHTTPError) and error.status in (404, 501)
+                        and not error.verdict.terminal)):
                 release_credential(cred)
                 released = True
                 _log(f"[{rid}] ↻ codebase embedding 路由不可用，回退 /v2/embeddings")
@@ -5251,10 +5013,10 @@ async def _embedding_call(body, rid, *, model, public_model, encoding, expected_
             tried.append(cred)
             surface = HTTPException(
                 status_code=status,
-                headers={"Retry-After": str(error.retry_after)} if getattr(error, "retry_after", None) else None,
+                headers=getattr(error, "headers", None),
                 detail=_safe_err_raw(raw, status))
             limit = _failover_limit()
-            if limit <= 0 or len(tried) > limit or not _embedding_replayable(error):
+            if limit <= 0 or len(tried) > limit or not _aux_replayable(error):
                 raise surface from None
             _log(f"[{rid}] ↻ embedding 换号重放 {len(tried)}/{limit} | 上游 HTTP {status}")
             release_credential(cred)
@@ -5331,16 +5093,9 @@ async def _rerank_call(body, rid, *, model, public_model, documents, top_n, retu
             async with _backend_stream(url, headers, body, timeout=EMBEDDING_TIMEOUT,
                                        rid=rid, model_name="rerank") as response:
                 if response.status_code != 200:
-                    raw = await read_bounded_error(response)
-                    code, message, error_body = _upstream_diagnostic(raw)
-                    observe_attempt("upstream_error", status_code=response.status_code,
-                                    upstream_code=code, upstream_msg=message)
-                    if response.status_code in (401, 403, 404, 429):
-                        _note_cred_status(cred, response.status_code, model=model, raw=raw,
-                                          retry_after=parse_retry_after(response.headers.get("Retry-After")))
-                    raise UpstreamHTTPError(
-                        response.status_code, raw,
-                        retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                    _check_upstream_status(response.status_code, await read_bounded_error(response),
+                                           cred, model, headers=response.headers, request_headers=headers,
+                                           scope="rerank")
                 raw = await response.aread()
             try:
                 result = rerank.parse_reply(
@@ -5348,7 +5103,7 @@ async def _rerank_call(body, rid, *, model, public_model, documents, top_n, retu
                 result["model"] = public_model
             except rerank.RerankUpstreamError as error:
                 observe_failure("rerank_upstream_refused")
-                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                _record_upstream_error(200, raw, cred, model, request_headers=headers, scope="envelope")
                 raise HTTPException(status_code=502, detail={"error": {
                     "message": f"上游 rerank 接口返回错误 {error.upstream_code}：{error.message}",
                     "type": "upstream_error", "upstream_code": error.upstream_code}}) from None
@@ -5362,10 +5117,10 @@ async def _rerank_call(body, rid, *, model, public_model, documents, top_n, retu
             tried.append(cred)
             surface = HTTPException(
                 status_code=status,
-                headers={"Retry-After": str(error.retry_after)} if getattr(error, "retry_after", None) else None,
+                headers=getattr(error, "headers", None),
                 detail=_safe_err_raw(raw, status))
             limit = _failover_limit()
-            if limit <= 0 or len(tried) > limit or not _embedding_replayable(error):
+            if limit <= 0 or len(tried) > limit or not _aux_replayable(error):
                 raise surface from None
             _log(f"[{rid}] ↻ rerank 换号重放 {len(tried)}/{limit} | 上游 HTTP {status}")
             release_credential(cred)
@@ -5842,6 +5597,13 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
     context = current_context()
     if context is not None:
         context.attempt = None
+    circuit = getattr(CONFIG.get("cred_pool"), "access_circuit", None)
+    if circuit and (wait := circuit.remaining(url)):
+        observe_attempt("upstream_circuit_open", code="shared_outage", status_code=503,
+                        retry_after=wait, credential=_attempt_identity(headers))
+        raw = json.dumps({"error": {"code": "shared_outage", "type": "service_unavailable",
+                                    "message": "上游站点连续拒绝访问，已暂停请求，请稍后重试"}}).encode()
+        raise UpstreamResponseError(503, raw, retry_after=wait)
 
     def attempt_headers():
         if context is None:
@@ -5930,6 +5692,13 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
                 if response.status_code == 200:
                     dial_budget.refund(dial_attempts["count"])
             yield response
+    except UpstreamHTTPError as error:
+        if circuit and error.verdict.kind == "access_denied":
+            identity = _attempt_identity(headers)
+            if circuit.denied(url, identity):
+                observe_attempt("upstream_circuit_open", code="shared_outage", status_code=403,
+                                retry_after=circuit.WINDOW, credential=identity)
+        raise
     except httpx.TransportError as error:
         if not isinstance(error, UpstreamProtocolError):
             observe_attempt("transport", code="read_interrupted" if opened else "before_headers",
@@ -5937,32 +5706,68 @@ async def _backend_stream(url, headers, body, *, timeout=300, rid="", model_name
         raise
 
 
+def _upstream_error_type(status: int) -> str:
+    if status == 429:
+        return "rate_limit_error"
+    return "invalid_request_error" if 400 <= status < 500 else "upstream_error"
+
+
 def _safe_err_raw(raw: bytes, status: int) -> dict:
     try:
-        return json.loads(raw.decode("utf-8", "replace"))
-    except Exception:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
         return {"error": {"message": raw.decode("utf-8", "replace")[:500], "type": "upstream_error", "code": status}}
+    if isinstance(payload, dict) and not isinstance(payload.get("error"), dict):
+        # Flattened business errors would otherwise become a stringified dict, losing the
+        # protocol error code and exposing unrelated metadata such as actions or request IDs.
+        code = payload.get("code", payload.get("errCode", payload.get("error_code")))
+        if type(code) in (str, int):
+            message = payload.get("msg") or payload.get("message") or f"上游错误 {code}"
+            return {"error": {"code": code, "message": str(message)[:500], "type": _upstream_error_type(status)}}
+    return payload
 
 
-def _check_upstream_status(status, raw, cred, model, *, headers=None, from_channel_fallback=False):
-    if status != 200:
-        retry_after = parse_retry_after((headers or {}).get("Retry-After"))
-        code, message, error_body = _upstream_diagnostic(raw)
-        observe_attempt("upstream_error", status_code=status, upstream_code=code,
-                        upstream_msg=message, upstream_body=error_body)
-        if not is_filter_error(raw):
-            _note_cred_status(cred, status, model=model, raw=raw, retry_after=retry_after,
-                              from_channel_fallback=from_channel_fallback)
-        # 上游排队满（6021 / queue.full）对外是「服务端容量不足、稍后重试」，不是本账号配额耗尽：
-        # 因此换 503 + 短退避回客户端（不是 429 + 600），并保留原上游状态供审计。503 在
-        # FAILOVER_CODES 内，所以 _failover_safe 仍会放行换号——轮转收益不变。
-        if _parse_queue_full(raw, status):
-            observe_attempt("upstream_queue_full", status_code=status,
-                            retry_after=QUEUE_FULL_RETRY_AFTER)
-            raise UpstreamHTTPError(QUEUE_FULL_STATUS_CODE, raw,
-                                    retry_after=QUEUE_FULL_RETRY_AFTER)
-        raise UpstreamHTTPError(status, raw, retry_after=retry_after,
-                                from_channel_fallback=from_channel_fallback)
+def _attempt_identity(headers):
+    if not headers or not headers.get("X-User-Id"):
+        return None
+    return account_key(profile_for_headers(headers), headers["X-User-Id"], headers.get("X-Enterprise-Id"))
+
+
+def _record_upstream_error(status, raw, cred, model, *, request_headers, headers=None,
+                           from_channel_fallback=False, scope="chat"):
+    """Apply one verdict to the audit trail and the relevant health namespace."""
+    verdict = classify(status, raw)
+    retry_after = parse_retry_headers(headers) if headers else None
+    if verdict.kind == "queue_full":
+        retry_after = max(QUEUE_FULL_RETRY_AFTER, retry_after or 0)
+    stage = "upstream_sse_error" if status == 200 and scope == "chat" else "upstream_error"
+    observe_attempt(stage, status_code=status, code=verdict.kind, credential=_attempt_identity(request_headers),
+                    upstream_code=verdict.code, upstream_msg=verdict.message, retry_after=retry_after,
+                    upstream_body=verdict.body if scope == "chat" else None)
+    # A paid route refusal is not evidence about the chat catalog. Preserve the narrower
+    # scopes for media and codebase models, but apply explicit account verdicts everywhere.
+    if not verdict.filtered and (
+            scope == "chat" or verdict.kind in ("restriction", "quota")
+            or status == 401 or (scope not in ("media", "envelope") and (
+                status in (403, 429) or status == 404 and scope != "codebase"))):
+        _note_cred_status(cred, status, model=model, raw=raw, retry_after=retry_after,
+                          from_channel_fallback=from_channel_fallback, verdict=verdict)
+    return verdict, retry_after
+
+
+def _check_upstream_status(status, raw, cred, model, *, request_headers, headers=None,
+                           from_channel_fallback=False, scope="chat"):
+    verdict, retry_after = _record_upstream_error(
+        status, raw, cred, model, request_headers=request_headers, headers=headers,
+        from_channel_fallback=from_channel_fallback, scope=scope)
+    if status == 200:
+        # Never retry a generation once HTTP 200 has been accepted, even before first output.
+        mapped = {"restriction": 403, "rate_limit": 429, "quota": 429, "queue_full": 503,
+                  "model_busy": 503}.get(verdict.kind, 502)
+        raise UpstreamFrameError(mapped, raw, retry_after=retry_after, verdict=verdict) from None
+    raise UpstreamHTTPError(503 if verdict.kind == "queue_full" else status, raw,
+                            retry_after=retry_after, from_channel_fallback=from_channel_fallback,
+                            verdict=verdict)
 
 
 @asynccontextmanager
@@ -5980,10 +5785,11 @@ async def _checked_chat_stream(url, headers, body, *, rid, model_name, cred,
                                    spend_budget=first_dial) as response:
             first_dial = False
             if response.status_code == 200:
-                _note_cred_model_ok(cred, body.get("model"))
-                _note_cred_transport_ok(cred)   # Fusion: 传输层连败清零
                 try:
                     yield response
+                except UpstreamFrameError as error:
+                    _check_upstream_status(200, error.raw, cred, body.get("model"), request_headers=headers,
+                                           from_channel_fallback=from_channel_fallback)
                 except (UpstreamProtocolError, EmptyResponseError, httpx.DecodingError) as error:
                     observe_attempt("upstream_sse", code=getattr(error, "code", "invalid_sse"))
                     raise
@@ -6013,39 +5819,8 @@ async def _checked_chat_stream(url, headers, body, *, rid, model_name, cred,
                         _log(f"[{rid}] 渠道拒绝，system 指令降级为 user 后同账号重试 | {model_name}")
                         continue
             _check_upstream_status(response.status_code, raw, cred, body.get("model"),
-                                   headers=response.headers, from_channel_fallback=from_channel_fallback)
-
-
-def _upstream_failure_identity(raw: bytes):
-    """Return the business code and request id an error body carries, when it has them.
-
-    The upstream answers some rejections with a bare object like
-    {"code": 11128, "msg": ..., "requestId": ...} rather than the OpenAI-shaped
-    {"error": {"code": ...}}. The generic reader looks for a nested "error" node first, so
-    a top-level code was previously dropped: the audit row recorded only "upstream_400"
-    and the request id was lost, which made a channel rejection impossible to count or to
-    quote back to the provider. Both values are plain identifiers, never user content.
-    """
-    fields = _error_fields(raw)
-    code = fields[0] if fields else ""
-    request_id = ""
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, UnicodeError, RecursionError):
-        payload = None
-    if isinstance(payload, dict):
-        for key in ("requestId", "request_id", "RequestId"):
-            value = payload.get(key)
-            if isinstance(value, str) and value.strip():
-                request_id = value.strip()[:64]
-                break
-        if not code:
-            for key in ("code", "errCode", "error_code"):
-                value = payload.get(key)
-                if value is not None and str(value).strip():
-                    code = str(value).strip()
-                    break
-    return (code[:24] if code else ""), request_id
+                                   headers=response.headers, request_headers=headers,
+                                   from_channel_fallback=from_channel_fallback)
 
 
 def _upstream_failure(error, model_name, t0, rid):
@@ -6056,20 +5831,18 @@ def _upstream_failure(error, model_name, t0, rid):
     else:
         status, raw = 502, _network_error_text(error).encode("utf-8")
         category = "上游响应格式错误" if isinstance(error, (UpstreamProtocolError, httpx.DecodingError)) else "网络错误"
-    if isinstance(error, UpstreamResponseError) and is_filter_error(raw):
+    if isinstance(error, UpstreamResponseError) and (
+            error.verdict.filtered if error.verdict else is_filter_error(raw)):
         _note_content_filter(rid, model_name, final=True)
         return status, raw
     else:
         if isinstance(error, UpstreamResponseError):
             # Record the upstream own code beside the HTTP status so a channel rejection
             # (11128) stays queryable instead of collapsing into "upstream_400".
-            code, request_id = _upstream_failure_identity(raw)
-            if code:
-                # The attempt keeps the upstream's own code; the request-level error_code
-                # stays "upstream_<status>" so existing alert rules and dashboards keep
-                # their meaning.
-                observe_attempt("upstream_http_error", status_code=status, error_code=code,
-                                upstream_request_id=request_id or None)
+            verdict = error.verdict or classify(status, raw)
+            if verdict.code:
+                observe_attempt("upstream_http_error", status_code=status, error_code=verdict.code[:24],
+                                upstream_request_id=verdict.request_id)
             observe_failure(f"upstream_{status}")
         else:
             observe_failure(type(error).__name__)
@@ -6166,6 +5939,8 @@ async def _fetch_checked_chat(url, headers, body, model_name, rid, cred=None, *,
             elif not _tool_choice_satisfied(calls, body):
                 validation_error = "invalid_sse"
         if not validation_error:
+            if not detector.detected:
+                _note_cred_model_ok(cred, body.get("model"))
             usage = result.get("usage") or {}
             observe_usage(usage)
             _note_cred_cost(cred, body.get("model"), usage)   # Fusion: EMA 扣费台账
@@ -6301,6 +6076,8 @@ async def _chat_sse_lines(url, headers, body, model_name, t0, rid, cred=None, *,
             else:
                 merged["usage"] = tracker.usage
             terminal = tracker.stream_terminal()
+        if not tracker.filter_detector.detected:
+            _note_cred_model_ok(cred, body.get("model"))
         if terminal is not None:
             yield terminal
             yield ""
@@ -6533,38 +6310,17 @@ def _replay_cost_note(error) -> str:
     return ""
 
 
-def _failover_safe(error, raw=b"") -> bool:
-    """Allow bounded failover without replaying restrictions, model errors or filtered responses."""
-    raw = raw or getattr(error, "raw", b"")
-    if is_filter_error(raw):
-        return False
-    code, _, _ = _upstream_diagnostic(raw)
-    if (code in MODEL_FORBIDDEN_CODES and isinstance(error, UpstreamHTTPError)
-            and error.status in (400, 404)):
-        # A plan-permission rejection is per account, not per request: another account in the
-        # pool may hold a plan that allows the model, so it stays replayable even though every
-        # other model-scoped code is not. model_forbidden() reports the 400 only after every
-        # candidate refused.
-        return True
-    if code == "11102":
-        return (isinstance(error, UpstreamHTTPError) and error.from_channel_fallback
-                and _parse_not_servable(raw, error.status) is not None)
-    if code in NO_FAILOVER_UPSTREAM_CODES:
-        return False
+def _failover_safe(error) -> bool:
+    """Only retry an actual HTTP refusal or a transport failure allowed by policy."""
     if isinstance(error, UpstreamHTTPError):
-        # 403 + 11140 is an account-level restriction: replaying it would move the same verdict
-        # onto more accounts, spend their requests on a refusal, and hide whether stopping the
-        # account worked. It is checked before FAILOVER_CODES, which contains 403 for the
-        # genuinely credential-broken case.
-        if _is_request_illegal(raw or error.raw, error.status):
+        verdict = error.verdict
+        if verdict.terminal:
             return False
-        if error.status in FAILOVER_CODES:
-            return True
-        # A plan-permission rejection is the one 400 worth replaying: another account in the
-        # pool may hold a plan that allows the model. Every other 400 is deterministic and
-        # must reach the client unchanged instead of being retried against every account.
-        return _is_model_forbidden(raw or error.raw, error.status) or (
-            error.from_channel_fallback and _parse_not_servable(raw, error.status) is not None)
+        if verdict.kind == "model":
+            # A plan rejection affects one account; console refusals are not site-wide.
+            return verdict.model_code == "11158" or (
+                error.from_channel_fallback and verdict.model_code == "11102")
+        return error.status in FAILOVER_CODES
     if isinstance(error, UpstreamResponseError):
         return False
     if isinstance(error, WRITE_TIMEOUT_TRANSPORT):
@@ -6629,8 +6385,8 @@ async def _routed_fetch(payload, canonical, model_name, rid, t0, fetch, routed, 
                 if isinstance(error, httpx.TransportError) and not isinstance(error, UpstreamProtocolError):
                     _note_cred_transport_failure(cred)
                 surface = HTTPException(status_code=status, detail=_safe_err_raw(raw, status),
-                                        headers=error.headers if isinstance(error, UpstreamHTTPError) else None)
-                if not budget.remaining or not _failover_safe(error, raw):
+                                        headers=getattr(error, "headers", None))
+                if not budget.remaining or not _failover_safe(error):
                     release_credential(cred)
                     raise surface from None
 
@@ -6692,11 +6448,9 @@ def _wrap_agenttool_error(status: int, raw: bytes, error) -> HTTPException:
             detail.get("message") if isinstance(detail, dict) else None) or (
             detail.get("msg") if isinstance(detail, dict) else None) or (
             raw.decode("utf-8", "replace").strip()[:500] or f"upstream HTTP {status}")
-        etype = ("rate_limit_error" if status == 429
-                 else "invalid_request_error" if 400 <= status < 500 else "upstream_error")
-        detail = {"error": {"message": message, "type": etype, "code": status}}
+        detail = {"error": {"message": message, "type": _upstream_error_type(status), "code": status}}
     return HTTPException(status_code=status, detail=detail,
-                         headers=error.headers if isinstance(error, UpstreamHTTPError) else None)
+                         headers=getattr(error, "headers", None))
 
 
 @dataclass(frozen=True)
@@ -6765,7 +6519,7 @@ async def _agenttool_attempts(tool: _AgentTool, body: dict, rid: str, borrowed, 
                                        rid=rid, model_name=tool.name) as response:
                 if response.status_code != 200:
                     _check_upstream_status(response.status_code, await read_bounded_error(response),
-                                           cred, None, headers=response.headers)
+                                           cred, None, headers=response.headers, request_headers=headers)
                 raw = await response.aread()
             try:
                 payload = json.loads(raw.decode("utf-8", "replace"))
@@ -6777,7 +6531,7 @@ async def _agenttool_attempts(tool: _AgentTool, body: dict, rid: str, borrowed, 
             recovered = observe_failure_seq()
             tried.append(_cred_manager(cred))
             limit = _failover_limit()
-            if limit <= 0 or len(tried) > limit or not _failover_safe(error, raw):
+            if limit <= 0 or len(tried) > limit or not _failover_safe(error):
                 raise _wrap_agenttool_error(status, raw, error) from None
             _release_failover_reservation()
             _log(f"[{rid}] ↻ 换凭证重放 {len(tried)}/{limit} | {tool.name} | 上游 HTTP {status}"
@@ -6790,7 +6544,6 @@ async def _agenttool_attempts(tool: _AgentTool, body: dict, rid: str, borrowed, 
         finally:
             if owned:
                 release_credential(cred)
-        _note_cred_model_ok(cred, None)
         if tried:
             observe_recovery(recovered)
         _log(f"[{rid}] ✔ {label} {tool.summarize(result)} | {profile} | {time.time() - t0:.1f}s")
@@ -6859,7 +6612,6 @@ MEDIA_IMAGE_GENERATE = _MediaAction("image-generate", "/v2/images/generations", 
 MEDIA_IMAGE_EDIT = _MediaAction("image-edit", "/v2/images/edits", MEDIA_IMAGE_TIMEOUT)
 MEDIA_VIDEO_SUBMIT = _MediaAction("video-submit", "/v2/videos/generations", MEDIA_VIDEO_SUBMIT_TIMEOUT)
 MEDIA_VIDEO_QUERY = _MediaAction("video-query", "/v2/videos/tasks", MEDIA_VIDEO_QUERY_TIMEOUT)
-_MEDIA_ROUTE_REFUSED = re.compile(r"route config not found|model .{0,80}(?:not found|not supported|not served)", re.I)
 
 
 def _media_store():
@@ -7006,7 +6758,7 @@ def _media_cred_for(model, tried=()):
         if profile not in media_generation.MEDIA_PROFILES:
             continue
         lease = pool._capacity.acquire(pool._capacity_key(entry),
-                                       CONFIG.get("max_inflight_per_account", 0), cm, generation)
+                                       pool._capacity_limit(profile), cm, generation)
         if lease is None:
             busy = True
             continue
@@ -7046,38 +6798,6 @@ def _media_bound_cred(account_identity: str):
     return cm, headers
 
 
-def _media_replayable(error) -> bool:
-    """Replay only when the body was never accepted or upstream explicitly refused."""
-    if isinstance(error, UpstreamHTTPError):
-        # Restricted and model-scoped refusals would fail the same way on another account.
-        code = _upstream_diagnostic(error.raw)[0]
-        if error.status in (400, 404):
-            raw = error.raw.decode("utf-8", "replace") if error.raw else ""
-            return (_parse_not_servable(error.raw, error.status) is not None
-                    or bool(_MEDIA_ROUTE_REFUSED.search(raw)))
-        return error.status in (401, 403, 429) and code not in NO_FAILOVER_UPSTREAM_CODES
-    return isinstance(error, REPLAYABLE_TRANSPORT)
-
-
-def _media_note_restriction(cred, code, body=None) -> bool:
-    """Park an account the upstream reports as restricted; other refusals leave its health alone.
-
-    Media endpoints are inference: a 403/11140 here is the same persistent verdict as chat
-    (B1), recorded with the upstream evidence an operator needs before releasing it.
-    """
-    pool = CONFIG.get("cred_pool")
-    if pool is None:
-        return False
-    if str(code or "") not in RESTRICTED_CODES:
-        # Only the account-restriction code parks an account. Model-scoped refusals (11129,
-        # 11148, 11158) stay with the model/route, exactly as on the chat path.
-        return False
-    cm, generation = cred if isinstance(cred, tuple) else (cred, None)
-    evidence = f"code={code}" if code else sanitize_log_text(str(body or ""), 200)
-    pool.note_restriction(cm, evidence=evidence, generation=generation)
-    return True
-
-
 async def _media_call(action: _MediaAction, body: dict, rid: str, *, model, parse,
                       cred=None, headers=None, allow_failover=True, lease_note=None):
     """POST one media request and parse the reply; paid media never replays timeouts or 5xx."""
@@ -7097,23 +6817,16 @@ async def _media_call(action: _MediaAction, body: dict, rid: str, *, model, pars
             async with _backend_stream(url, headers, body, timeout=action.timeout,
                                        rid=rid, model_name=action.name) as response:
                 if response.status_code != 200:
-                    raw = await read_bounded_error(response)
-                    code, message, error_body = _upstream_diagnostic(raw)
-                    observe_attempt("upstream_error", status_code=response.status_code,
-                                    upstream_code=code, upstream_msg=message)
-                    # Health isolation: only a restriction code or 401 reaches the cooldown/refresh path.
-                    if not _media_note_restriction(cred, code, error_body) and response.status_code == 401:
-                        _note_cred_status(cred, 401, raw=raw)
-                    raise UpstreamHTTPError(
-                        response.status_code, raw,
-                        retry_after=parse_retry_after(response.headers.get("Retry-After")))
+                    _check_upstream_status(response.status_code, await read_bounded_error(response),
+                                           cred, model, headers=response.headers, request_headers=headers,
+                                           scope="media")
                 raw = await response.aread()
             try:
                 result = parse(json.loads(raw.decode("utf-8", "replace")))
             except media_generation.MediaUpstreamError as error:
                 # A business refusal may already be billed; never replay it on another account.
                 observe_failure("media_upstream_refused")
-                _media_note_restriction(cred, error.upstream_code, _upstream_diagnostic(raw)[2])
+                _record_upstream_error(200, raw, cred, model, request_headers=headers, scope="envelope")
                 raise HTTPException(status_code=502, detail={"error": {
                     "message": f"上游媒体接口返回错误 {error.upstream_code}：{error.message}",
                     "type": "upstream_error", "upstream_code": error.upstream_code}}) from None
@@ -7127,7 +6840,7 @@ async def _media_call(action: _MediaAction, body: dict, rid: str, *, model, pars
             tried.append(cred)
             limit = _failover_limit()
             surface = _wrap_agenttool_error(status, raw, error)
-            if not allow_failover or limit <= 0 or len(tried) > limit or not _media_replayable(error):
+            if not allow_failover or limit <= 0 or len(tried) > limit or not _aux_replayable(error):
                 raise surface from None
             _log(f"[{rid}] ↻ 媒体换号重放 {len(tried)}/{limit} | {action.name} | 上游 HTTP {status}")
             release_credential(cred)
@@ -7610,7 +7323,7 @@ async def _nonstream_adapted(url, headers, body, model_name, t0, rid, cred, *, a
     except (httpx.HTTPError, UpstreamResponseError) as error:
         status, raw = _upstream_failure(error, model_name, t0, rid)
         raise HTTPException(status_code=status, detail=_safe_err_raw(raw, status),
-                            headers=error.headers if isinstance(error, UpstreamHTTPError) else None) from None
+                            headers=getattr(error, "headers", None)) from None
     except ClientHungUp:
         return _hungup_response(rid, model_name, t0)
     result = converter.get_nonstream_response()
@@ -8172,6 +7885,15 @@ def _positive_int(value):
         raise argparse.ArgumentTypeError("必须为正整数")
     return number
 
+
+def _inflight_per_account_arg(value):
+    number = _nonnegative_int(value)
+    maximum = SCHEMA["max_inflight_per_account"]["max"]
+    if number > maximum:
+        raise argparse.ArgumentTypeError(f"不能超过 {maximum}")
+    return number
+
+
 def _projection_bytes_arg(value):
     number = _nonnegative_int(value)
     if number != 0 and number < 256:
@@ -8488,9 +8210,15 @@ def main():
     ap.add_argument("--max-concurrent", type=_nonnegative_int, metavar="N",
                     default=os.environ.get("CODEBUDDY2API_MAX_CONCURRENT", "64"),
                     help="推理端点并发上限（超出立即 503），默认 64；0 不限制")
-    ap.add_argument("--max-inflight-per-account", type=_nonnegative_int, metavar="N",
+    ap.add_argument("--max-inflight-per-account", type=_inflight_per_account_arg, metavar="N",
                     default=os.environ.get("CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT", "0"),
                     help="单账号在途上限，默认 0（不限制）；满载返回 503，不借容量切换到收费账号")
+    ap.add_argument("--max-inflight-per-account-cn", type=_inflight_per_account_arg, metavar="N",
+                    default=os.environ.get("CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN", "0"),
+                    help="国内站单账号在途上限，默认 0（继承公用上限）；正数单独覆盖")
+    ap.add_argument("--max-inflight-per-account-intl", type=_inflight_per_account_arg, metavar="N",
+                    default=os.environ.get("CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL", "0"),
+                    help="国际站单账号在途上限，默认 0（继承公用上限）；正数单独覆盖")
     ap.add_argument("--upstream-keepalive", type=_boolean_arg, nargs="?", const=True,
                     default=os.environ.get("CODEBUDDY2API_UPSTREAM_KEEPALIVE", "false"),
                     help="按上游入口复用有界连接池，默认 false；重启生效，不改变超时或重放规则")
@@ -8569,9 +8297,20 @@ def main():
         _persist_cli_language(args.lang)
         return login(site=args.site, open_browser=not args.no_browser)
 
+    from app.startup import ServiceLock, ServiceLockError
+    try:
+        with ServiceLock(managed_auth_dir()) as service:
+            _start_gateway(args, ap, dotenv_keys, launch, service)
+    except ServiceLockError as error:
+        print(f"[serve] {error}", file=sys.stderr)
+        return 2
+
+
+def _start_gateway(args, ap, dotenv_keys, launch, service):
     for key in ("max_images", "image_policy", "max_request_bytes", "log_body_limit",
                 "tool_call_max_retry", "max_inbound_bytes", "max_collect_bytes", "max_concurrent",
                 "failover_max", "retry_write_timeout", "upstream_keepalive", "max_inflight_per_account",
+                "max_inflight_per_account_cn", "max_inflight_per_account_intl",
                 "request_context_mode", "prompt_mode", "stream_mode", "model_capability_guard",
                 "admin_allowed_origins", "routing_scheduler", "catalog_probe_mode",
                 "responses_projection_mode", "responses_projection_max_bytes",
@@ -8600,10 +8339,30 @@ def main():
         sys.stderr.write("[log] --log / CODEBUDDY2API_LOG 已停用；请在 WebUI 查看 SQLite 日志。\n")
     CONFIG["log_path"] = None
     from app import runtime_management
-    runtime_management.initialize(sys.modules[__name__], args, parser=ap, dotenv_keys=dotenv_keys)
-    # The running-instance lease is claimed with the other background threads, after
-    # catalog and usage hydration, so an offline tool never races the first write.
-    control_store = CONFIG.get("control_store")
+    import sqlite3
+    lease_stop = threading.Event()
+    control_store = None
+    try:
+        runtime_management.initialize(sys.modules[__name__], args, parser=ap, dotenv_keys=dotenv_keys)
+        CONFIG["control_store"].claim_service_lease()
+        control_store = CONFIG["control_store"]
+        _serve_gateway(args, ap, launch, service, lease_stop)
+    finally:
+        lease_stop.set()
+        if control_store is not None:
+            try:
+                control_store.release_service_lease()
+            except sqlite3.Error as error:
+                print(f"[lease] 服务心跳清理失败：{type(error).__name__}", file=sys.stderr)
+        runtime_management.close(CONFIG)
+    if CONFIG.get("restart_requested"):
+        # A self-update swapped the program files; start them with the original invocation.
+        sys.stderr.write("[update] 正在按原启动参数重启…\n")
+        restart_process(launch)
+
+
+def _serve_gateway(args, ap, launch, service, lease_stop):
+    from app import runtime_management
     # Authentication is enforced per request. A missing key locks inference (or enables the
     # explicit OPEN_NOAUTH compatibility mode) without preventing the management account from
     # starting on a remote bind.
@@ -8652,30 +8411,22 @@ def main():
     except SessionStoreError as error:
         # An obsolete session snapshot survived, so the new key epoch must not activate:
         # a later start under the superseded key could adopt it and revive admin cookies.
-        runtime_management.close(CONFIG)
         ap.error(str(error))
     model_rates.refresh(sys.modules[__name__])  # Audit and control stores are open from here on.
     runtime_management.start_key_housekeeping(CONFIG)
-    if control_store is not None:
-        control_store.claim_service_lease()
-        _persist_cli_language(args.lang, control_store, CONFIG)
-        threading.Thread(target=_lease_loop, args=(control_store,),
-                         daemon=True, name="service-lease").start()
-    threading.Thread(target=_refresher_loop, args=(CONFIG["cred_pool"],),
-                     daemon=True, name="cred-refresher").start()
-    threading.Thread(target=_reconcile_loop, args=(CONFIG["cred_pool"],),
-                     daemon=True, name="cred-reconcile").start()
+    _persist_cli_language(args.lang, CONFIG["control_store"], CONFIG)
+    service.start_worker(_lease_loop, CONFIG["control_store"], lease_stop, name="service-lease")
+    service.start_worker(_refresher_loop, CONFIG["cred_pool"], name="cred-refresher")
+    service.start_worker(_reconcile_loop, CONFIG["cred_pool"], name="cred-reconcile")
     if credits_mod is not None:
-        threading.Thread(target=_housekeeper_loop, args=(CONFIG["cred_pool"], ledger),
-                         daemon=True, name="cred-housekeeper").start()
+        service.start_worker(_housekeeper_loop, CONFIG["cred_pool"], ledger, name="cred-housekeeper")
     # Restricted accounts have no expiry, so this loop is their only automatic way back. It is
     # a no-op while the switch is off, and probes at most one account per tick.
-    threading.Thread(target=restricted_probe.loop, args=(sys.modules[__name__],),
-                     daemon=True, name="restricted-probe").start()
+    service.start_worker(restricted_probe.loop, sys.modules[__name__], name="restricted-probe")
     if (updater := CONFIG.get("updater")) is not None:
-        threading.Thread(target=updater.check_loop, daemon=True, name="update-check").start()
+        service.start_worker(updater.check_loop, name="update-check")
     if (backups := CONFIG.get("backups")) is not None:
-        threading.Thread(target=backups.loop, daemon=True, name="config-backup").start()
+        service.start_worker(backups.loop, name="config-backup")
 
     if not args.skip_check:
         preflight()
@@ -8712,19 +8463,7 @@ def main():
     _log("==== converter 启动 ====")
 
     CONFIG["launch"] = launch
-    try:
-        run_server(app, CONFIG, host=args.host, port=args.port)
-    finally:
-        if CONFIG.get("control_store") is not None:
-            try:
-                CONFIG["control_store"].release_service_lease()
-            except Exception:
-                pass
-        runtime_management.close(CONFIG)
-    if CONFIG.get("restart_requested"):
-        # A self-update swapped the program files; start them with the original invocation.
-        sys.stderr.write("[update] 正在按原启动参数重启…\n")
-        restart_process(launch)
+    run_server(app, CONFIG, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

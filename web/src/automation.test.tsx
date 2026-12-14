@@ -132,7 +132,7 @@ it("retains a ready catalog alongside a failed balance sync without reporting a 
   expect(detail.getByText("同步异常")).toBeTruthy();
   expect(detail.getByText("失败原因：credits: billing unavailable")).toBeTruthy();
   expect(detail.queryByText("认证正常")).toBeNull();
-  expect(await detail.findByText("暂无该凭证的请求明细")).toBeTruthy();
+  expect(await detail.findByText("保留期内暂无该账号的请求或事件")).toBeTruthy();
   expect(post).not.toHaveBeenCalled();
 });
 

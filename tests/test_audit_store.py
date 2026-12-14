@@ -432,6 +432,54 @@ class AuditStoreTests(unittest.TestCase):
         self.assertEqual(self.store.event("runtime", "finished", pending)["reason"], "stale_epoch")
         self.assertEqual(self.store.storage()["ingest_count"], 0)
 
+    def test_health_history_uses_only_attributed_failure_evidence(self):
+        for key, stage, cause in (("sse", "upstream_sse_error", "channel"),
+                                  ("open", "upstream_circuit_open", "shared_outage")):
+            self.store.record_request(self.record(key, credential="a", outcome="error", attempts=[
+                {"stage": stage, "credential": "a", "code": cause, "status_code": 503, "retry_after": 12},
+                {"stage": "upstream_error", "credential": "b", "code": "restriction", "upstream_code": "11140"}]))
+        self.store.record_request(self.record("old", credential="a", outcome="error", status_code=403, attempts=[
+            {"stage": "upstream_attempt", "credential": "a"},
+            {"stage": "upstream_error", "code": "restriction", "upstream_code": "11140"}]))
+        self.store.record_request(self.record("unknown", credential="a", outcome="error", status_code=403, attempts=[
+            {"stage": "upstream_error", "credential": "a", "code": "private.info",
+             "upstream_code": "private.info", "upstream_msg": "private.info"}]))
+        rows = {r["id"]: r for r in self.store.credential_health_history("a")["items"]}
+        for key, cause in (("sse", "channel"), ("open", "shared_outage")):
+            self.assertEqual(rows[key]["cause"], cause)
+            self.assertEqual(rows[key]["status_code"], 503)
+            self.assertEqual(rows[key]["retry_after"], 12)
+            self.assertNotIn("upstream_code", rows[key])
+        for key in ("old", "unknown"):
+            self.assertEqual(rows[key]["status_code"], 403)
+            self.assertNotIn("cause", rows[key])
+            self.assertNotIn("upstream_code", rows[key])
+
+    def test_health_history_merges_only_related_events_and_obeys_retention(self):
+        now = time.time()
+        for n in range(22):
+            self.store.record_request(self.record(f"r{n}", credential="a", started_at=now - 22 + n))
+        self.store.event("admin", "credential.refresh", {"credential": "a", "event_id": "refresh", "ok": False})
+        self.store.event("runtime", "credential.restricted_probe", {
+            "event_id": "probe", "credential": "a", "code": "11140", "status_code": 403, "outcome": "error"})
+        self.store.event("admin", "credential.reset-cooldown", {
+            "event_id": "reset", "credential": "a", "outcome": "success", "code": "reset_cooldown"})
+        self.store.event("admin", "credential.enabled", {"credential": "b"})
+        self.store.event("runtime", "credential.restricted_probe", {"upstream_code": "11140"})
+        self.store.event("credit", "credit.consume", {"credential": "a", "delta": -5})
+        self.store.event("admin", "credential.private.info", {"credential": "a"})
+        rows = self.store.credential_health_history("a")["items"]
+        self.assertEqual([r["id"] for r in rows], ["reset", "probe", "refresh"] + [f"r{i}" for i in range(21, 4, -1)])
+        self.assertEqual(rows[0]["outcome"], "success")
+        self.assertEqual(rows[1], {"id": "probe", "started_at": rows[1]["started_at"], "kind": "event",
+                                   "action": "credential.restricted_probe", "outcome": "error",
+                                   "status_code": 403, "upstream_code": "11140"})
+        self.assertEqual(rows[2]["outcome"], "error")
+        with patch("app.audit_store.time.time", return_value=rows[0]["started_at"] + 31 * 86400):
+            self.assertEqual(self.store.credential_health_history("a"), {"items": []})
+        self.store.clear("details")
+        self.assertEqual(self.store.credential_health_history("a"), {"items": []})
+
     def test_cursor_filters_and_search(self):
         for index in range(5):
             self.store.record_request(self.record(f"r{index}", started_at=time.time(),

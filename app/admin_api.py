@@ -759,6 +759,19 @@ def install_admin(app, config, gateway):
             return JSONResponse({"id": identity, field: value, "revision": control.snapshot()["revision"]})
         return await run_in_threadpool(apply)
 
+    @route("GET", "/admin/credentials/{id}/health-history")
+    async def credential_health_history(request):
+        identity = request.path_params["id"]
+        def fetch():
+            if selected(identity) is None:
+                return error_response(404, "凭证不存在")
+            history = getattr(audit, "credential_health_history", None)
+            result = history(identity) if history else None
+            if result is None or result.get("degraded"):
+                return error_response(503, "账号健康轨迹暂时无法读取，请检查审计存储状态")
+            return JSONResponse(result)
+        return await run_in_threadpool(fetch)
+
     @route("POST", "/admin/credentials/{id}/restricted-probe")
     async def credential_restricted_probe(request):
         """Send one real chat request on a restricted account to ask if upstream lifted it."""

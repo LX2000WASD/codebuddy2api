@@ -40,32 +40,36 @@ def parse_events(raw: str) -> list[dict]:
 class ResetTimeParsingTests(unittest.TestCase):
     """429 reset timestamps must parse in both observed upstream wordings."""
 
+    now = 1_700_000_000  # 2023-11-14 22:13:20 UTC
+
+    def setUp(self):
+        self.enterContext(patch("app.catalog_view.time")).time.return_value = self.now
+
     def test_english_utc_form_still_parses(self):
-        ahead = time.time() + 3600
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ahead))
-        raw = f"your usage will reset at {stamp} UTC+0, alternatively upgrade".encode()
-        parsed = gateway._parse_reset_time(raw)
-        self.assertIsNotNone(parsed)
-        self.assertAlmostEqual(parsed, ahead, delta=5)
+        for stamp in ("2023-11-14 22:13:50 UTC", "2023-11-14 22:13:50 UTC+0",
+                      "2023-11-15 06:13:50 UTC+8", "2023-11-14 17:13:50 UTC-5"):
+            with self.subTest(stamp=stamp):
+                raw = f"your usage will reset at {stamp}, alternatively upgrade".encode()
+                self.assertEqual(gateway._parse_reset_time(raw), self.now + 30)
 
     def test_chinese_form_full_width_no_space_no_timezone(self):
-        # 契约:无时区中文文案固定按东八区解释——输入与期望都用 UTC+8 墙钟构造,
-        # 与运行机器的本地时区无关(否则该用例只在 UTC+8 机器上成立)。
-        from datetime import datetime, timedelta, timezone
+        # 无时区中文文案固定按东八区解释，与运行机器的本地时区无关。
+        for stamp in ("2023-11-1506：13：50", "2023－11－156：13：50"):
+            with self.subTest(stamp=stamp):
+                raw = f"当前模型额度不足，可在{stamp}重置可用。您可以切换其他模型".encode()
+                self.assertEqual(gateway._parse_reset_time(raw), self.now + 30)
 
-        cn_tz = timezone(timedelta(hours=8))
-        target = datetime.now(cn_tz) + timedelta(hours=1)
-        ahead = target.strftime("%Y-%m-%d %H:%M:%S")
-        ahead_cn = ahead.replace(":", "：")
-        raw = f"当前模型额度不足，可在{ahead_cn.replace(' ', '')}重置可用。您可以切换其他模型".encode("utf-8")
-        parsed = gateway._parse_reset_time(raw)
-        self.assertIsNotNone(parsed)
-        self.assertAlmostEqual(parsed, target.replace(microsecond=0).timestamp(), delta=5)
+    def test_reset_time_window_is_inclusive(self):
+        for delta, valid in ((-61, False), (-60, True), (30 * 86400, True), (30 * 86400 + 1, False)):
+            with self.subTest(delta=delta):
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(self.now + delta))
+                raw = f"reset at {stamp} UTC+0".encode()
+                self.assertEqual(gateway._parse_reset_time(raw), self.now + delta if valid else None)
 
     def test_implausible_timestamps_are_rejected(self):
-        past = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() - 86400))
-        far = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(time.time() + 90 * 86400))
-        for text in (f"reset at {past} UTC+0", f"reset at {far} UTC+0", "no timestamp here"):
+        for text in ("no timestamp here", "2023-11-31 06:13:50 UTC+8", "2023-11-14 22:13:509 UTC+0",
+                     "2023-11-15 14:13:50 UTC+123", "2023-11-15 14:13:50 UTC+24",
+                     "2023-11-15 06:13:50 UTC+8:30", "2023-11-15 06:13:50 UTC+"):
             with self.subTest(text=text):
                 self.assertIsNone(gateway._parse_reset_time(text.encode()))
 

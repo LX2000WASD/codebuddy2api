@@ -20,6 +20,7 @@ from dotenv import parser as dotenv_parser
 
 from .control_store import ControlStore
 from .settings import SCHEMA, validate_settings
+from .startup import ServiceLock, ServiceLockError
 
 MAX_ENV_BYTES = 256 * 1024
 LEASE_STALE_S = 90              # Three heartbeat intervals (see converter.LEASE_INTERVAL_S)
@@ -238,19 +239,25 @@ def migrate(*, env_file=None, no_env=False, data_dir=None, db=None, dry_run=Fals
     if not report["changes"] and not language_update:
         report["muted"] = bool(info["settings"].get("config_notice_muted"))
         return report
-    _probe_write_lock(targets["db_path"])
-    store = ControlStore(targets["db_path"])
+    # A heartbeat can be stale after a crash. A live directory lock cannot.
+    path = targets["db_path"]
     try:
-        snapshot = store.snapshot()
-        if snapshot["revision"] != info["revision"]:
-            raise MigrationError("控制库在检查后被其它进程修改，请重新执行")
-        updates = {**report["changes"], "config_notice_muted": True}
-        if language_update:
-            updates["language"] = language
-        store.update_settings(updates, snapshot["revision"])
-        report["written"] = True
-        report["muted"] = True
-        report["revision"] = snapshot["revision"] + 1
-    finally:
-        store.close()
+        with ServiceLock(path.parent):
+            _probe_write_lock(path)
+            store = ControlStore(path)
+            try:
+                snapshot = store.snapshot()
+                if snapshot["revision"] != info["revision"]:
+                    raise MigrationError("控制库在检查后被其它进程修改，请重新执行")
+                updates = {**report["changes"], "config_notice_muted": True}
+                if language_update:
+                    updates["language"] = language
+                store.update_settings(updates, snapshot["revision"])
+                report["written"] = True
+                report["muted"] = True
+                report["revision"] = snapshot["revision"] + 1
+            finally:
+                store.close()
+    except ServiceLockError as error:
+        raise MigrationError(str(error)) from None
     return report

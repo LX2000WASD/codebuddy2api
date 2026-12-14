@@ -47,7 +47,7 @@ docker compose up -d --no-build
 ## 本地移植层
 
 - **选路：**按账号 × 模型隔离 429 软冷却，支持暂停选号（`paused`）、积分保底、临期积分加权与传输层连败降权。
-- **账号停权：**推理遇到 403 / `11140` 时对该账号持久停权，不换号重放。默认开启的受限号探活会发送真实对话请求。调整 `CODEBUDDY2API_RESTRICTED_PROBE` 前请阅读[恢复与重试规则](docs/advanced.zh-CN.md#故障与重试)。
+- **账号停权：**仅明确的账号受限判定会持久停权。单独的 403 或 `request illegal` 不足以停权。默认自动探活会发送真实对话请求，只有完整有效的回答才算恢复。详见[恢复与重试规则](docs/advanced.zh-CN.md#故障与重试)。
 - **运行监控：**提供 `/healthz`、`/admin/status`、`/admin/diagnostic`、用量趋势、积分到期提醒，可选 webhook、Bark 或邮件告警。详见[融合层管理 API](docs/fusion-api.md)。
 
 ## 文档

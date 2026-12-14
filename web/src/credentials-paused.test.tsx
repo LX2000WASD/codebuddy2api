@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, useResource } from "./api";
@@ -44,8 +45,16 @@ function drawer(): HTMLElement {
   if (!el) throw new Error("detail drawer is not open");
   return el as HTMLElement;
 }
-const logsCalls = (get: { mock: { calls: unknown[][] } }) =>
-  get.mock.calls.filter(([path]) => String(path).startsWith("/logs?")).length;
+function drawerReads() {
+  const read = vi.fn<(path: string) => Promise<{ data: unknown }>>();
+  vi.spyOn(api, "get").mockImplementation((path) =>
+    path === "/growth-jobs" ? Promise.resolve({ data: { jobs: [] } }) : read(path),
+  );
+  return read;
+}
+
+const historyCalls = (get: { mock: { calls: unknown[][] } }) =>
+  get.mock.calls.filter(([path]) => String(path).endsWith("/health-history")).length;
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -58,16 +67,20 @@ afterEach(() => {
 });
 
 describe("credential detail drawer request budget", () => {
-  it("fetches /admin/logs once when opened and never again on a toggle", async () => {
+  it("fetches one timeline on demand and never refetches on a toggle", async () => {
     mockRow();
-    const get = vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
+    const get = drawerReads().mockResolvedValue({ data: { items: [] } });
     vi.mocked(fusionMutate).mockResolvedValue({ id: "one", paused: true });
-    render(<Credentials />);
+    render(
+      <StrictMode>
+        <Credentials />
+      </StrictMode>,
+    );
 
-    // Open the drawer on its default (overview) tab: exactly one logs request.
+    expect(historyCalls(get)).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "详情" }));
-    expect(await screen.findByText("暂无该凭证的请求明细")).toBeTruthy();
-    expect(logsCalls(get)).toBe(1);
+    expect(await screen.findByText("保留期内暂无该账号的请求或事件")).toBeTruthy();
+    expect(get.mock.calls.map(([path]) => path)).toEqual(["/credentials/one/health-history"]);
 
     // Toggle the paused switch inside the drawer. The optimistic overlay makes
     // every render produce a fresh derived row; the effect must not follow it.
@@ -75,7 +88,7 @@ describe("credential detail drawer request budget", () => {
       fireEvent.click(within(drawer()).getByRole("switch", { name: "暂停账号 one.info" })),
     );
     expect(fusionMutate).toHaveBeenCalled();
-    expect(logsCalls(get)).toBe(1);
+    expect(historyCalls(get)).toBe(1);
     expect(await screen.findByText(/账号已暂停/)).toBeTruthy();
   });
 
@@ -84,13 +97,162 @@ describe("credential detail drawer request budget", () => {
     const get = vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
     render(<Credentials />);
     fireEvent.click(screen.getByRole("button", { name: "详情" }));
-    await screen.findByText("暂无该凭证的请求明细");
-    expect(logsCalls(get)).toBe(1);
+    await screen.findByText("保留期内暂无该账号的请求或事件");
+    expect(historyCalls(get)).toBe(1);
     // Leaving the overview tab fetches nothing; coming back fetches once.
     fireEvent.click(screen.getByRole("tab", { name: "自动化配置" }));
-    expect(logsCalls(get)).toBe(1);
+    expect(historyCalls(get)).toBe(1);
     fireEvent.click(screen.getByRole("tab", { name: "概览与请求" }));
-    expect(logsCalls(get)).toBe(2);
+    await screen.findByText("保留期内暂无该账号的请求或事件");
+    expect(historyCalls(get)).toBe(2);
+  });
+
+  it("keeps a bare 403 unclassified and shows the original request, not the failed attempt", async () => {
+    mockRow({ id: "id+one", last_error_code: "http_403" });
+    const get = drawerReads()
+      .mockResolvedValueOnce({
+        data: {
+          items: [
+            {
+              id: "same",
+              kind: "event",
+              started_at: 20,
+              action: "credential.refresh",
+              outcome: null,
+            },
+            {
+              id: "same",
+              kind: "request",
+              started_at: 10,
+              model: "model-a",
+              outcome: "error",
+              status_code: 403,
+              cause: null,
+              upstream_body: "sensitive body",
+              credential: "private-name.info",
+            },
+            {
+              id: "earlier",
+              kind: "request",
+              started_at: 9,
+              outcome: "error",
+              status_code: 403,
+              upstream_code: "11128",
+              cause: "channel",
+              retry_after: 0.5,
+            },
+          ],
+        },
+      })
+      .mockResolvedValueOnce({
+        data: { id: "same", outcome: "success", status_code: 200, attempts: [] },
+      });
+    render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+    const history = await screen.findByRole("list", { name: "健康时间线" });
+    expect(get.mock.calls.map(([path]) => path)).toEqual(["/credentials/id%2Bone/health-history"]);
+    const [event, bare, channel] = within(history).getAllByRole("listitem");
+    expect(event.textContent).toContain("凭证刷新");
+    expect(event.textContent).toContain("未记录结果");
+    expect(event.querySelector("time")?.dateTime).toBe("1970-01-01T00:00:20.000Z");
+    expect(within(event).queryByRole("button")).toBeNull();
+    expect(bare.textContent).toContain("HTTP 403");
+    expect(bare.textContent).toContain("原因未确认");
+    expect(channel.textContent).toContain("渠道受限");
+    expect(channel.textContent).toContain("上游码 11128");
+    expect(channel.textContent).toContain("重试等待 0.5 秒");
+    expect(drawer().textContent).not.toMatch(/停权|上游账号限制|11140|sensitive body|private-name/);
+    const trigger = within(bare).getByRole("button", { name: "查看请求详情" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const log = within(screen.getByRole("dialog", { name: "日志详情与实际尝试" }));
+    expect(await log.findByText("HTTP 200")).toBeTruthy();
+    expect(log.getByText("成功")).toBeTruthy();
+    expect(log.queryByText("HTTP 403")).toBeNull();
+    fireEvent.click(log.getByRole("button", { name: "关闭抽屉" }));
+    expect(document.activeElement).toBe(trigger);
+    expect(get.mock.calls.map(([path]) => path)).toEqual([
+      "/credentials/id%2Bone/health-history",
+      "/logs/same",
+    ]);
+  });
+
+  it("ignores a late response from another credential even if its adapter ignores abort", async () => {
+    vi.mocked(useResource).mockReturnValue({
+      data: [row, { ...row, id: "two", name: "two.info" }],
+      reload: vi.fn(),
+      loading: false,
+      refreshing: false,
+      error: null,
+    });
+    const get = drawerReads()
+      .mockImplementationOnce(async () => {
+        // Both drawers open in the same turn; deliver A after B without using timers.
+        await Promise.resolve();
+        return { data: { items: [{ id: "a", kind: "request", started_at: 1, model: "stale" }] } };
+      })
+      .mockResolvedValueOnce({
+        data: {
+          items: [
+            { id: "b", kind: "request", started_at: 2, model: "current", outcome: "cancelled" },
+          ],
+        },
+      });
+    render(<Credentials />);
+    const [first, second] = screen.getAllByRole("button", { name: "详情" });
+    fireEvent.click(first);
+    fireEvent.click(within(drawer()).getByRole("button", { name: "关闭抽屉" }));
+    fireEvent.click(second);
+    await screen.findByText("current");
+    expect(get.mock.calls.map(([path]) => path)).toEqual([
+      "/credentials/one/health-history",
+      "/credentials/two/health-history",
+    ]);
+    const history = screen.getByRole("list", { name: "健康时间线" });
+    expect(history.textContent).toContain("current");
+    expect(history.textContent).toContain("取消");
+    expect(history.textContent).not.toContain("stale");
+  });
+
+  it("distinguishes unavailable and malformed history from an empty account and recovers", async () => {
+    mockRow();
+    drawerReads()
+      .mockRejectedValueOnce(new Error("sensitive diagnostic"))
+      .mockResolvedValueOnce({ data: { items: [{ id: "bad", kind: "request" }] } })
+      .mockResolvedValueOnce({ data: { items: [] } })
+      .mockResolvedValueOnce({
+        data: {
+          items: [
+            {
+              id: "recent",
+              kind: "request",
+              started_at: 1,
+              outcome: "error",
+              status_code: 403,
+              cause: "restriction",
+              upstream_code: "11140",
+              total_tokens: 0,
+              credit: 0,
+            },
+          ],
+        },
+      });
+    render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("无法加载该账号的健康记录");
+      expect(alert.textContent).not.toContain("sensitive diagnostic");
+      expect(screen.queryByText("保留期内暂无该账号的请求或事件")).toBeNull();
+      fireEvent.click(within(alert).getByRole("button", { name: "重试" }));
+    }
+    await screen.findByText("保留期内暂无该账号的请求或事件");
+    fireEvent.click(screen.getByRole("button", { name: "刷新健康时间线" }));
+    const history = await screen.findByRole("list", { name: "健康时间线" });
+    expect(history.textContent).toContain("上游账号限制");
+    expect(history.textContent).toContain("上游码 11140");
+    expect(history.textContent).toContain("0 Token");
+    expect(history.textContent).toContain("0 Credit");
   });
 });
 
@@ -250,7 +412,7 @@ describe("account recovery", () => {
     mockRow({ paused: false });
     view.rerender(<Credentials />);
     expect(paused).toHaveProperty("checked", false);
-    expect(logsCalls(get)).toBe(1);
+    expect(historyCalls(get)).toBe(1);
   });
 
   it("keeps a failed pause write separate from enablement and reverts the optimistic row", async () => {

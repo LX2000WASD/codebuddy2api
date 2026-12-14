@@ -114,9 +114,32 @@ class EnvironmentConfigTests(unittest.TestCase):
         self.assertTrue(all(items[key]['source'] == 'cli' and items[key]['locked']
                             for key in ('upstream_keepalive', 'max_inflight_per_account')))
 
+    def test_regional_account_limits_resolve_and_lock_independently(self):
+        cn, intl = 'max_inflight_per_account_cn', 'max_inflight_per_account_intl'
+        saved = {'max_inflight_per_account': 3, cn: 2, intl: 4}
+        _, items, config = self.start({'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN': '8',
+                                       'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL': '10000'},
+                                      cli=('--max-inflight-per-account-cn=0',), saved=saved)
+        self.assertEqual((config['max_inflight_per_account'], config[cn], config[intl]), (3, 0, 10000))
+        self.assertEqual((items[cn]['source'], items[intl]['source']), ('cli', 'environment'))
+        self.assertTrue(items[cn]['locked'] and items[intl]['locked'])
+        self.assertFalse(items['max_inflight_per_account']['locked'])
+        _, items, config = self.start(cli=('--max-inflight-per-account-intl', '1'))
+        self.assertEqual((config[cn], config[intl]), (2, 1))
+        self.assertFalse(items[cn]['locked'])
+        self.assertTrue(items[intl]['locked'])
+
+    def test_cli_account_limits_reject_out_of_range_values(self):
+        for flag in ('--max-inflight-per-account', '--max-inflight-per-account-cn',
+                     '--max-inflight-per-account-intl'):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit):
+                self.start(cli=(flag, '10001'))
+
     def test_invalid_pooling_environment_fails_before_startup(self):
         for env in ({'CODEBUDDY2API_UPSTREAM_KEEPALIVE': 'invalid'},
-                    {'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT': '-1'}):
+                    {'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT': '-1'},
+                    {'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN': '10001'},
+                    {'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL': '-1'}):
             with self.subTest(env=env), self.assertRaises(SystemExit):
                 self.start(env)
 
@@ -325,6 +348,8 @@ class EnvironmentConfigTests(unittest.TestCase):
                   'CODEBUDDY2API_MAX_CONCURRENT': '2', 'CODEBUDDY2API_TOOL_CALL_MAX_RETRY': '1',
                   'CODEBUDDY2API_FAILOVER_MAX': '1', 'CODEBUDDY2API_RETRY_WRITE_TIMEOUT': 'true',
                   'CODEBUDDY2API_UPSTREAM_KEEPALIVE': 'true', 'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT': '2',
+                  'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN': '1',
+                  'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL': '0',
                   'CODEBUDDY2API_REQUEST_CONTEXT_MODE': 'scoped',
                   'CODEBUDDY2API_RESPONSES_PROJECTION_MODE': 'passthrough',
                   'CODEBUDDY2API_RESPONSES_PROJECTION_MAX_BYTES': '0',
@@ -346,6 +371,7 @@ class EnvironmentConfigTests(unittest.TestCase):
         service = self.compose({})
         for name in ('CODEBUDDY2API_FAILOVER_MAX', 'CODEBUDDY2API_RETRY_WRITE_TIMEOUT',
                      'CODEBUDDY2API_UPSTREAM_KEEPALIVE', 'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT',
+                     'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_CN', 'CODEBUDDY2API_MAX_INFLIGHT_PER_ACCOUNT_INTL',
                      'CODEBUDDY2API_REQUEST_CONTEXT_MODE',
                      'CODEBUDDY2API_RESPONSES_PROJECTION_MODE',
                      'CODEBUDDY2API_RESPONSES_PROJECTION_MAX_BYTES', 'CODEBUDDY2API_STREAM_MODE',

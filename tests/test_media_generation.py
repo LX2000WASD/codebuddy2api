@@ -1115,8 +1115,8 @@ class MediaRoutingTests(fixtures.RegionRoutingFixture):
         self.add_account("cn2", "cn-cli")
         self.configure_media(profiles=("cn-cli", "cn2", "cn-work", "intl-cli", "intl-work"))
         self.enterContext(patch.dict(converter.CONFIG, {"failover_max": 2}))
-        # A 403 replays but never cools the account down.
-        self.image_statuses = [403]
+        # An explicit account-level HTTP refusal can replay without penalizing chat.
+        self.media_replies = [(403, {"code": 10001, "msg": "synthetic refusal"})]
         result = self.client.post("/v1/images/generations", json={"prompt": "x"})
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(len(self.media_requests), 2)
@@ -1223,13 +1223,17 @@ class MediaRoutingTests(fixtures.RegionRoutingFixture):
                 self.assertEqual(len(self.media_requests), 1)
                 self.assert_health()
 
-    def test_unrelated_business_code_keeps_replaying_without_cooling(self):
-        self.restricted_pair()
-        self.media_replies = [(403, {"code": 10001, "msg": "synthetic refusal"})]
-        result = self.client.post("/v1/images/generations", json={"prompt": "x"})
-        self.assertEqual(result.status_code, 200, result.text)
-        self.assertEqual(len(self.media_requests), 2)
-        self.assert_health()
+    def test_opaque_denials_capacity_and_ambiguous_envelopes_do_not_rotate_or_disable(self):
+        for status, body, expected in ((403, {"error": {"message": "access denied"}}, 403),
+                                       (429, {"code": 6021, "msg": "queue.full"}, 503),
+                                       (200, {"code": 11140, "msg": "too many requests"}, 502)):
+            with self.subTest(status=status):
+                self.restricted_pair()
+                self.media_replies = [(status, body)]
+                result = self.client.post("/v1/images/generations", json={"prompt": "x"})
+                self.assertEqual(result.status_code, expected, result.text)
+                self.assertEqual(len(self.media_requests), 1)
+                self.assert_health()
 
     def test_media_requests_carry_session_and_trace_headers(self):
         self.assertEqual(self.client.post("/v1/images/generations", json={"prompt": "x"}).status_code, 200)

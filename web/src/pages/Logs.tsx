@@ -398,7 +398,7 @@ function LogFilters({
   );
 }
 
-function Outcome({ value }: { value: unknown }) {
+export function Outcome({ value }: { value: unknown }) {
   const t = useT();
   if (value === "success") return <Badge tone="good">{t("logs.outcome.success")}</Badge>;
   if (value === "error") return <Badge tone="bad">{t("logs.outcome.error")}</Badge>;
@@ -444,11 +444,13 @@ function RequestDetail({
   loading,
   error,
   retry,
+  onClose,
 }: {
   item: RecordValue;
   loading: boolean;
   error: string | null;
   retry: () => void;
+  onClose: () => void;
 }) {
   const t = useT();
   const [showFields, setShowFields] = useState(false);
@@ -496,7 +498,7 @@ function RequestDetail({
           ) : null}
         </dl>
         <Cluster className={s.destinations} gap="4">
-          <ConsoleLink href="/dashboard/routing?section=credentials">
+          <ConsoleLink href="/dashboard/routing?section=credentials" onClick={onClose}>
             {t("logs.inspectAccounts")} <Icon name="arrow" size="sm" />
           </ConsoleLink>
           <ConsoleLink href="/dashboard/routing">
@@ -756,68 +758,13 @@ export function Logs() {
   return <LogList key={kind} kind={kind} url={url} />;
 }
 
-function LogList({ kind, url }: { kind: Kind; url: UrlParams }) {
+export function useLogDetail(kind: Kind) {
   const t = useT();
-  const filters = useMemo(() => readFilters(url, kind), [url, kind]);
-  const names = useAccountNames(kind === "credit");
-  const [page, setPage] = useState<{ filters: Filters; cursors: string[] }>({
-    filters,
-    cursors: [],
-  });
-  const cursors = page.filters === filters ? page.cursors : [];
-  const [sort, setSort] = useState<TableSort>(null);
-  const results = useRef<HTMLDivElement>(null);
-  const goToPage = (next: string[]) => {
-    setPage({ filters, cursors: next });
-    // The mobile layout can be fifty records tall. Start each page at its first row.
-    results.current?.focus({ preventScroll: true });
-    results.current?.scrollIntoView?.({ block: "start" });
-  };
-  const onSort = useCallback((id: string) => setSort((current) => nextSort(current, id, true)), []);
   const [detail, setDetail] = useState<RecordValue | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const detailRequest = useRef<AbortController | null>(null);
   useEffect(() => () => detailRequest.current?.abort(), []);
-  const [clear, setClear] = useState(false);
-  const [keyNames, setKeyNames] = useState<Names | null>(null);
-  useEffect(() => {
-    if (kind !== "request") return;
-    const controller = new AbortController();
-    void api
-      .get<unknown>("/keys", { signal: controller.signal })
-      .then((response) => {
-        if (controller.signal.aborted) return;
-        const rows = list(object(response.data).items);
-        setKeyNames(
-          Object.fromEntries(
-            rows
-              .filter((item) => typeof item.id === "string" && typeof item.name === "string")
-              .map((item) => [item.id, item.name]),
-          ),
-        );
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [kind]);
-  const params = new URLSearchParams({ kind, limit: "50" });
-  for (const [key, value] of Object.entries(filters)) {
-    if (value) params.set(key, value);
-  }
-  if (cursors.length) params.set("cursor", cursors.at(-1)!);
-  const resource = useResource(`/logs?${params.toString()}`, normalize);
-  const items = resource.data?.items;
-  const keyLabel = useCallback(
-    (value: unknown) => {
-      if (value == null || value === "") return t("logs.legacyApiKey");
-      const id = text(value);
-      if (id === "anonymous") return t("logs.anonymousApiKey");
-      if (id === "admin-external") return t("logs.externalApiKey");
-      if (!keyNames) return id;
-      return Object.hasOwn(keyNames, id) ? keyNames[id] : t("logs.deletedApiKey", { id });
-    },
-    [keyNames, t],
-  );
   const closeDetail = () => {
     detailRequest.current?.abort();
     detailRequest.current = null;
@@ -856,6 +803,90 @@ function LogList({ kind, url }: { kind: Kind; url: UrlParams }) {
         });
     },
     [kind, t],
+  );
+  const detailDrawer = (
+    <DrawerPresence>
+      {detail && (
+        <Drawer
+          title={t(kind === "request" ? "logs.detailTitle" : "logs.eventFields")}
+          onClose={closeDetail}
+          closeLabel={t("common.closeDrawer")}
+        >
+          {kind === "request" ? (
+            <RequestDetail
+              item={detail}
+              loading={detailLoading}
+              error={detailError}
+              retry={() => openDetail(detail)}
+              onClose={closeDetail}
+            />
+          ) : (
+            <Fields data={detail} />
+          )}
+        </Drawer>
+      )}
+    </DrawerPresence>
+  );
+  return { openDetail, detailDrawer };
+}
+
+function LogList({ kind, url }: { kind: Kind; url: UrlParams }) {
+  const t = useT();
+  const filters = useMemo(() => readFilters(url, kind), [url, kind]);
+  const names = useAccountNames(kind === "credit");
+  const [page, setPage] = useState<{ filters: Filters; cursors: string[] }>({
+    filters,
+    cursors: [],
+  });
+  const cursors = page.filters === filters ? page.cursors : [];
+  const [sort, setSort] = useState<TableSort>(null);
+  const results = useRef<HTMLDivElement>(null);
+  const goToPage = (next: string[]) => {
+    setPage({ filters, cursors: next });
+    // The mobile layout can be fifty records tall. Start each page at its first row.
+    results.current?.focus({ preventScroll: true });
+    results.current?.scrollIntoView?.({ block: "start" });
+  };
+  const onSort = useCallback((id: string) => setSort((current) => nextSort(current, id, true)), []);
+  const { openDetail, detailDrawer } = useLogDetail(kind);
+  const [clear, setClear] = useState(false);
+  const [keyNames, setKeyNames] = useState<Names | null>(null);
+  useEffect(() => {
+    if (kind !== "request") return;
+    const controller = new AbortController();
+    void api
+      .get<unknown>("/keys", { signal: controller.signal })
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        const rows = list(object(response.data).items);
+        setKeyNames(
+          Object.fromEntries(
+            rows
+              .filter((item) => typeof item.id === "string" && typeof item.name === "string")
+              .map((item) => [item.id, item.name]),
+          ),
+        );
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [kind]);
+  const params = new URLSearchParams({ kind, limit: "50" });
+  for (const [key, value] of Object.entries(filters)) {
+    if (value) params.set(key, value);
+  }
+  if (cursors.length) params.set("cursor", cursors.at(-1)!);
+  const resource = useResource(`/logs?${params.toString()}`, normalize);
+  const items = resource.data?.items;
+  const keyLabel = useCallback(
+    (value: unknown) => {
+      if (value == null || value === "") return t("logs.legacyApiKey");
+      const id = text(value);
+      if (id === "anonymous") return t("logs.anonymousApiKey");
+      if (id === "admin-external") return t("logs.externalApiKey");
+      if (!keyNames) return id;
+      return Object.hasOwn(keyNames, id) ? keyNames[id] : t("logs.deletedApiKey", { id });
+    },
+    [keyNames, t],
   );
   const filtered = Object.values(filters).some(Boolean);
   const nextCursor = resource.data?.has_more && resource.data.next_cursor;
@@ -962,26 +993,7 @@ function LogList({ kind, url }: { kind: Kind; url: UrlParams }) {
           </Toolbar>
         )}
       </Stack>
-      <DrawerPresence>
-        {detail && (
-          <Drawer
-            title={t(kind === "request" ? "logs.detailTitle" : "logs.eventFields")}
-            onClose={closeDetail}
-            closeLabel={t("common.closeDrawer")}
-          >
-            {kind === "request" ? (
-              <RequestDetail
-                item={detail}
-                loading={detailLoading}
-                error={detailError}
-                retry={() => openDetail(detail)}
-              />
-            ) : (
-              <Fields data={detail} />
-            )}
-          </Drawer>
-        )}
-      </DrawerPresence>
+      {detailDrawer}
       <DrawerPresence>
         {clear && (
           <ClearLogs

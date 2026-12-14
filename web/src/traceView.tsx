@@ -1,5 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { metric, number, type RecordValue } from "./api";
+import { healthCauseLabel } from "./credentialHealth";
 import { useT } from "./i18n";
 import { Badge } from "./ui";
 import { Fields, webToolLabel } from "./values";
@@ -17,7 +18,7 @@ import s from "./traceView.module.scss";
 /** Semantic weight of a stage: `warn` is a retry/recovery marker, not a failure. */
 export type TraceTone = "normal" | "failed" | "warn";
 
-type StageMeta = { label: string; tone: TraceTone };
+type StageMeta = { label: string; tone: TraceTone; attributed?: boolean };
 
 /**
  * Every stage the backend records today (app/observability.py observe_attempt and its
@@ -29,6 +30,9 @@ const STAGES: Record<string, StageMeta> = {
   upstream_attempt: { label: "logs.stage.upstreamAttempt", tone: "normal" },
   upstream_http: { label: "logs.stage.upstreamHttp", tone: "normal" },
   upstream_http_error: { label: "logs.stage.upstreamHttpError", tone: "failed" },
+  upstream_error: { label: "cred.history.stage.error", tone: "failed", attributed: true },
+  upstream_sse_error: { label: "cred.history.stage.stream", tone: "failed", attributed: true },
+  upstream_circuit_open: { label: "cred.history.stage.circuit", tone: "failed", attributed: true },
   transport: { label: "logs.stage.transport", tone: "failed" },
   upstream_queue_full: { label: "logs.stage.upstreamQueueFull", tone: "failed" },
   dsml_repaired: { label: "logs.stage.dsmlRepaired", tone: "warn" },
@@ -51,21 +55,7 @@ const STAGES: Record<string, StageMeta> = {
   observer: { label: "logs.stage.observer", tone: "warn" },
 };
 
-/**
- * Tone for one step: the table default, refined by what the record itself says.
- *
- * `upstream_http` is the one stage whose meaning depends on the status it carries — a 200
- * is the healthy path, a 4xx/5xx is that dial being rejected. `upstream_http_error` is
- * *not* a reliable companion: converter.py:4300 only emits it when the error body carries
- * a business code, so a bare 429/403/500 records that stage alone. Treating the status as
- * decoration would draw a rejected dial as a healthy step.
- *
- * The distribution behind this was measured on a real audit database (312 MB, snapshot
- * taken 2026-10-17): 170 of 93,527 `upstream_http` rows were non-200 (164×429, 4×500,
- * 2×403). That snapshot predates `upstream_http_error` (added 2026-10-21, commit 4251e7b),
- * so it cannot prove the companion stage is absent in current data — the conditional
- * emission at converter.py:4300 is what proves it.
- */
+// Older trails may have only the HTTP response, without a separate error marker.
 function toneFor(stage: string, statusCode: number | null): TraceTone {
   if (stage === "upstream_http" && statusCode !== null && statusCode >= 400) return "failed";
   return Object.hasOwn(STAGES, stage) ? STAGES[stage].tone : "normal";
@@ -198,6 +188,7 @@ function CopyId({ value, label: ariaLabel }: { value: string; label: string }) {
 function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
   const t = useT();
   const meta = Object.hasOwn(STAGES, step.stage) ? STAGES[step.stage] : null;
+  const upstreamCode = meta?.attributed ? label(step.raw, "upstream_code") : null;
   const tool = webToolLabel(step.raw.model);
   const [expanded, setExpanded] = useState(false);
   const parts: string[] = [];
@@ -223,11 +214,22 @@ function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
           </strong>
           {tool && <span title={String(step.raw.model)}>{t(tool)}</span>}
           {step.statusCode !== null && (
-            <Badge tone={statusTone(step.statusCode)}>HTTP {step.statusCode}</Badge>
+            <Badge
+              tone={
+                step.tone === "failed" && step.statusCode < 400
+                  ? "neutral"
+                  : statusTone(step.statusCode)
+              }
+            >
+              HTTP {step.statusCode}
+            </Badge>
           )}
-          {step.errorCode !== null && (
+          {meta?.attributed ? (
+            <Badge tone="bad">{healthCauseLabel(step.raw.code)}</Badge>
+          ) : step.errorCode !== null ? (
             <Badge tone={step.tone === "failed" ? "bad" : "neutral"}>{step.errorCode}</Badge>
-          )}
+          ) : null}
+          {upstreamCode && <Badge>{t("cred.history.upstream", { code: upstreamCode })}</Badge>}
           {step.retryAfter !== null && (
             <Badge tone="warn">{t("logs.trace.retryAfter", { n: step.retryAfter })}</Badge>
           )}

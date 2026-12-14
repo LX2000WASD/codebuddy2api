@@ -47,7 +47,7 @@ Use the client key, not the WebUI cookie. All regions share these URLs. See [cli
 ## Local port layer
 
 - **Routing:** soft 429 cooldowns per account × model, account pauses (`paused`), a credit floor, preference for expiring credits and temporary demotion after repeated transport failures.
-- **Account restrictions:** an inference 403 / `11140` persistently disables that account without replaying on another. Automatic probes send real chat requests by default. See [recovery and retry rules](docs/advanced.md#troubleshooting-and-retries) before changing `CODEBUDDY2API_RESTRICTED_PROBE`.
+- **Account restrictions:** only confirmed account verdicts suspend routing. A bare 403 or `request illegal` does not. Automatic checks send real chat requests and require a completed answer, not just HTTP 200. See [recovery and retry rules](docs/advanced.md#troubleshooting-and-retries).
 - **Operations:** `/healthz`, `/admin/status`, `/admin/diagnostic`, usage trends, credit expiry and optional webhook, Bark or email alerts. See the [Fusion management API](docs/fusion-api.md) (Chinese).
 
 ## Documentation

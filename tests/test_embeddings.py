@@ -246,6 +246,17 @@ class EmbeddingRoutingTests(fixtures.RegionRoutingFixture):
         self.assertEqual(response.json()["error"]["upstream_code"], 10040)
         self.assertEqual(len(self.embedding_requests), 2)
 
+    def test_queue_and_channel_refusals_never_open_a_paid_fallback(self):
+        for status, body, expected in ((429, {"code": 6021}, 503), (404, {"code": "11-128"}, 404)):
+            with self.subTest(status=status), patch.dict(converter.CONFIG, {"failover_max": 2}):
+                self.embedding_requests.clear()
+                self.embedding_replies = [(status, body)]
+                response = self.post("hello")
+                self.assertEqual(response.status_code, expected, response.text)
+                self.assertEqual([request.url.path for request, _ in self.embedding_requests],
+                                 ["/codebase/openai/v1/embeddings"])
+                self.assertFalse(self.pool._model_fail)
+
     def test_embedding_has_independent_sixteen_way_capacity(self):
         with patch.dict(converter.CONFIG, {"max_inflight_per_account": 1}), \
                 patch.object(self.pool._capacity, "acquire", wraps=self.pool._capacity.acquire) as acquire:

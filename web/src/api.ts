@@ -627,6 +627,49 @@ export type Credential = RecordValue & {
   /** Orthogonal to enabled: paused leaves the account in the pool for check-in/travel. */
   paused?: boolean;
 };
+function healthHistoryResponse(value: unknown) {
+  const { items } = object(value);
+  if (!Array.isArray(items)) throw new Error("Missing health history");
+  return items.map((item: unknown) => {
+    const row = object(item);
+    const { id, kind, outcome } = row;
+    const at = new Date((number(row.started_at) ?? NaN) * 1000);
+    if (
+      typeof id !== "string" ||
+      !id ||
+      (kind !== "request" && kind !== "event") ||
+      Number.isNaN(at.getTime())
+    )
+      throw new Error("Invalid health record");
+    return {
+      id,
+      kind,
+      at,
+      outcome:
+        outcome === "success" || outcome === "error" || outcome === "cancelled" ? outcome : null,
+      action: typeof row.action === "string" ? row.action : null,
+      model: typeof row.model === "string" ? row.model : null,
+      status: number(row.status_code),
+      upstreamCode: typeof row.upstream_code === "string" ? row.upstream_code : null,
+      cause: typeof row.cause === "string" ? row.cause : null,
+      retryAfter: number(row.retry_after),
+      tokens: number(row.total_tokens),
+      credit: number(row.credit),
+    };
+  });
+}
+
+// Share in-flight reads (including StrictMode remounts), but start a fresh snapshot
+// on each visit: a new attempt may have changed the verdict since the last one.
+export function useCredentialHistory(id: string) {
+  return useResource(
+    `/credentials/${encodeURIComponent(id)}/health-history`,
+    healthHistoryResponse,
+    {
+      ttlMs: 0,
+    },
+  );
+}
 export type CatalogProfileVersions = {
   accounts: number;
   distinct: number;

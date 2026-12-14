@@ -354,16 +354,18 @@ class PoolCooldownPersistenceTests(unittest.TestCase):
                 self.assertEqual(pool._model_fail, {})
                 self.assertEqual(pool._blocks.view(), {})
 
-    def test_plain_403_cooldowns_without_disabling(self):
+    def test_opaque_403_does_not_incriminate_the_account(self):
         pool = self.pool(self.credential())
         store = converter_local_ControlStore(self.root / "control.sqlite3")
         self.addCleanup(store.close)
         identity = pool._entries[0]["account_key"]
         store.set_credential(identity, True)
         self.enterContext(patch.dict(converter.CONFIG, {"control_store": store, "management": None}))
-        pool.note_status(pool._entries[0]["cm"], 403, raw=b"forbidden")
+        for raw in (b"forbidden", b"", b"<html>Access denied</html>"):
+            pool.note_status(pool._entries[0]["cm"], 403, raw=raw)
         self.assertTrue(converter.model_policy.credential_enabled(converter.CONFIG, pool._entries[0]))
-        self.assertFalse(pool._healthy(pool._entries[0]))
+        self.assertTrue(pool._healthy(pool._entries[0]))
+        self.assertEqual(pool.snapshot()[0]["auth_fails"], 0)
 
 
     def test_reset_returns_the_account_to_a_fresh_state(self):

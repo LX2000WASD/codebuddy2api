@@ -60,12 +60,11 @@ def _msg_text(m: dict) -> str:
 
 
 _RESET_DATETIME_RE = re.compile(
-    r"(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2}:\d{2})\s*(?:UTC\s*([+-]?\d{1,2}))?",
+    r"(?<!\d)(\d{4}-\d{2}-\d{2})\s*(\d{1,2}:\d{2}:\d{2})"
+    r"(?:\s*(UTC)(?:\s*([+-]?\d{1,2}))?)?"
+    r"(?![\d:a-z]|\.\d|\s*(?:UTC|[+-]))",  # Never take a prefix of a malformed timestamp.
     re.IGNORECASE,
 )
-
-
-_RESET_DATE_TIME_JOIN_RE = re.compile(r"(\d{4}-\d{2}-\d{2})(\d{1,2}:\d{2}:\d{2})")
 
 
 _RESET_DEFAULT_UTC_OFFSET = 8
@@ -89,9 +88,7 @@ def _parse_reset_time(raw: bytes) -> float | None:
         text = raw.decode("utf-8", "replace")
     except Exception:
         return None
-    # Normalize: full-width colons/minus -> half-width; restore missing date-time space.
-    text = text.replace("：", ":").replace("－", "-")
-    text = _RESET_DATE_TIME_JOIN_RE.sub(r"\1 \2", text)
+    text = text.replace("：", ":").replace("－", "-").replace("＋", "+")
     m = _RESET_DATETIME_RE.search(text)
     if not m:
         return None
@@ -100,7 +97,7 @@ def _parse_reset_time(raw: bytes) -> float | None:
         dt = datetime.strptime(
             f"{m.group(1)} {hour:02d}:{minute:02d}:{second:02d}", "%Y-%m-%d %H:%M:%S"
         )
-        offset = int(m.group(3)) if m.group(3) else _RESET_DEFAULT_UTC_OFFSET
+        offset = int(m.group(4) or 0) if m.group(3) else _RESET_DEFAULT_UTC_OFFSET
         stamp = dt.replace(tzinfo=timezone(timedelta(hours=offset))).timestamp()
     except (ValueError, OverflowError):
         return None

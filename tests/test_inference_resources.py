@@ -224,6 +224,73 @@ class PoolCapacityTests(fixtures.GatewayFixture, unittest.TestCase):
         self.addCleanup(lease.release)
         return lease
 
+    def test_unscoped_sticky_pick_uses_each_accounts_region_even_with_no_default_limit(self):
+        self.fx.configure(profiles=("cn-work", "intl-cli"))
+        gateway.CONFIG.update(max_inflight_per_account=0, max_inflight_per_account_cn=1,
+                              max_inflight_per_account_intl=2)
+        leases = [self.acquire() for _ in range(3)]
+        with self.assertRaises(HTTPException) as error:
+            self.acquire()
+        self.assertEqual(error.exception.detail["error"]["code"], "credential_concurrency_limit")
+        rows = {row["uid"]: (row["in_flight"], row["max_in_flight"]) for row in self.fx.pool.snapshot()}
+        self.assertEqual(rows, {"cn-work": (1, 1), "intl-cli": (2, 2)})
+        for lease in leases:
+            lease.release()
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
+    def test_zero_override_inherits_and_hot_changes_count_existing_leases(self):
+        self.fx.configure(profiles=("intl-work",))
+        gateway.CONFIG.update(max_inflight_per_account_cn=3, max_inflight_per_account_intl=0)
+        first = self.acquire()
+        with self.assertRaises(HTTPException):
+            self.acquire()
+        gateway.CONFIG["max_inflight_per_account_intl"] = 2
+        second = self.acquire()
+        gateway.CONFIG["max_inflight_per_account_intl"] = 0
+        first.release()
+        with self.assertRaises(HTTPException):
+            self.acquire()
+        second.release()
+        self.acquire()
+
+    def test_atomic_reservation_rechecks_limit_after_header_io(self):
+        self.fx.configure(profiles=("cn-cli",))
+        gateway.CONFIG.update(max_inflight_per_account=0, max_inflight_per_account_cn=0)
+        cm = self.acquire()[0]
+        original = cm.get_headers
+
+        def shrink():
+            gateway.CONFIG["max_inflight_per_account_cn"] = 1
+            return original()
+
+        with patch.object(cm, "get_headers", side_effect=shrink), self.assertRaises(HTTPException) as error:
+            self.acquire()
+        self.assertEqual(error.exception.detail["error"]["code"], "credential_concurrency_limit")
+        self.assertEqual(self.fx.pool.snapshot()[0]["in_flight"], 1)
+
+    def test_unknown_profile_does_not_inherit_a_region_by_prefix(self):
+        gateway.CONFIG.update(max_inflight_per_account_cn=2, max_inflight_per_account_intl=3)
+        entry = self.fx.pool._index_cm[self.fx.entries["cn-cli"]["cm"]]
+        with patch.dict(entry, profile="intl-unknown"):
+            row = next(row for row in self.fx.pool.snapshot() if row["uid"] == "cn-cli")
+            self.assertEqual(row["max_in_flight"], 1)
+
+    def test_media_and_chat_share_the_domestic_limit(self):
+        self.fx.configure(profiles=("cn-cli",))
+        gateway.CONFIG.update(max_inflight_per_account=0, max_inflight_per_account_cn=1)
+        chat = self.acquire()
+        model = gateway.media_generation.DEFAULT_IMAGE_MODEL
+        with self.assertRaises(HTTPException) as error:
+            gateway._media_cred_for(model)
+        self.assertEqual(error.exception.detail["error"]["code"], "credential_concurrency_limit")
+        chat.release()
+        media, _ = gateway._media_cred_for(model)
+        self.addCleanup(media.release)
+        with self.assertRaises(HTTPException):
+            self.acquire()
+        media.release()
+        self.assertEqual(self.fx.pool._capacity._counts, {})
+
     def test_busy_sticky_and_early_expiry_account_spills_within_same_cost_tier(self):
         with patch.object(self.fx.pool, "_expiry_rank", side_effect=lambda e: (False, 1 if e["uid"] == "cn-cli" else 2)):
             first, second = self.acquire(), self.acquire()
@@ -397,6 +464,12 @@ class RequestCapacityTests(fixtures.GatewayFixture, unittest.IsolatedAsyncioTest
 
 
 class ConfigurationTests(unittest.TestCase):
+    def test_regional_limits_accept_only_integers_in_the_common_range(self):
+        for key in ("max_inflight_per_account_cn", "max_inflight_per_account_intl"):
+            for invalid in (-1, 10001, True, 1.5, "1"):
+                with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                    validate_settings({key: invalid})
+
     def test_defaults_precedence_validation_and_ui_modes(self):
         self.assertFalse(SCHEMA["upstream_keepalive"]["default"])
         self.assertEqual(SCHEMA["max_inflight_per_account"]["default"], 0)

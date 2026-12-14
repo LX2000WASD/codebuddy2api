@@ -526,9 +526,11 @@ FEFO（先到期先出）明细 + 日均需耗，供首页提醒卡片。
 
 ---
 
-## 11. 上游停权（HTTP 403 / code 11140）
+## 11. 上游停权与账号健康
 
-上游对**账号**返回 403 + `request illegal`（另有 displayMsg 口径「账号存在异常行为 / restricted due to unusual activity」）时，推理链路命中一次即持久停权；该判定不换号重放。
+推理收到明确的账号异常限制（包括 `displayMsg`），或 `11140` 与对应拒绝文案同时出现，才持久停权。HTTP 错误与 SSE 业务错误采用同一判据，均不换号重放。单独的 `request illegal`、渠道拒绝（`11128` / `11-128`）和限流提示不算停权。
+
+`GET /admin/credentials/{id}/health-history` 需要管理会话，返回 `{"items": [...]}`。按 `started_at`（Unix 秒）倒序，最多 20 条保留期内的请求和管理事件。每项含 `id`、`started_at`、`kind`（`request` 或 `event`），可选 `action`、`outcome`、`status_code`、`model`、`upstream_code`、`cause` 和 `retry_after`（秒）。只有最终账号可见请求用量 `total_tokens`、`credit`。归因需有对应账号的尝试记录，不能由 HTTP 403 单独推断。未知账号返回 404，审计存储不可用返回 503。
 
 凭证记录新增四个字段（`GET /admin/credentials` 每条记录始终携带；未受限时 `restricted=false`，其余为 `null`）：
 
@@ -536,15 +538,15 @@ FEFO（先到期先出）明细 + 日均需耗，供首页提醒卡片。
 | --- | --- | --- |
 | `restricted` | boolean | 是否处于上游停权状态 |
 | `restricted_at` | number \| null | 判定时刻（epoch 秒） |
-| `restricted_reason` | string \| null | 固定原因串「上游判定账号受限（HTTP 403 / code 11140）」 |
+| `restricted_reason` | string \| null | 上游判定账号受限；历史记录可能含原 HTTP 状态与业务码 |
 | `restricted_evidence` | string \| null | 安全过滤后的证据，只含状态码、业务码与上游文案（如 `HTTP 403 code=11140 request illegal`） |
 
 - 与 `enabled` 在同一次控制库写入里生效：`restricted=true` 必然 `enabled=false`。因此 `health` 枚举**不新增取值**，受限号显示 `health="disabled"`，靠 `restricted` 字段与「人工停用」区分。
 - 出池范围：选路（`_healthy` / `pick`）与四条自动化链（签到、旅行、每日活跃、保号任务）都读 `credentials.enabled`，停权后一并停止；重启、刷新 token、重载凭证都不会自动回池。
-- **没有时间自动释放**，也不写 `fail_until`、不抬高 `credential_cooldowns` 的 1 小时上限（那是「陈旧或伪造的冷却文件不能永久停号」的不变量）。释放有人工两条入口与探活一条，都是幂等操作：
+- **没有时间自动释放**。即使本地短冷却到期，也要经以下途径解除停权：
   - `PATCH /admin/credentials/{id}` `{"enabled": true}`：启用即人工放行，`restricted` 与证据字段一并清除（只改本地状态，不访问上游）；
   - `POST /admin/credentials/{id}/reset-cooldown`：清冷却的同时解除停权，结果新增 `restricted_released: bool`，命中时 `message` 为「已人工解除上游停权（403/11140）并清除该账号冷却」。
-- **探活释放**（§11.1）：一次真实 chat 请求拿到 HTTP 200 即解除停权，写的是与人工放行同一个控制库操作；11140/401/429/5xx 一律只记录，不改任何状态。
+- **探活释放**（§11.1）：成功取得有效完整回答且停权状态未变，才能解除停权。
 - 链路级判定不升级为账号停权（同一账号可能 chat 200、打卡 403/11140）：自动化链路上的同码 403 只关该链当日——每日活跃写 `daily_chats.state=restricted` 并停止当日排期（手动触发也直接跳过），签到不会把 403 记成「今日已签到」。
 - 诊断视图（§3）同样不新增 `health` 取值：受限号报 `health="disabled"`、`disabled_reason="上游限制（11140）"` 与 `accounts[].restricted=true`；完整证据仍只在 `/admin/credentials` 的 `restricted*` 字段里。
 
@@ -556,9 +558,9 @@ FEFO（先到期先出）明细 + 日均需耗，供首页提醒卡片。
 
 | 上游结果 | 动作 |
 | --- | --- |
-| HTTP 200 | `clear_restricted`（`enabled=true`、清证据）并记 `released=true`；该号立即可被选路 |
-| HTTP 403 + code 11140 | 不改状态，连续失败计数 +1；连续 3 次后退避到 `max(间隔, 86400)` 秒 |
-| 其它（401/429/5xx/传输失败） | 不改状态，不推进失败计数 |
+| HTTP 200、完整 SSE、非空文本、无截断与拒绝 | 凭证身份和控制库版本未变，且写入成功后才返回 `released=true` |
+| 明确受限（含 SSE 错误帧） | 保持停权，失败计数 +1；连续 3 次后退避到 `max(间隔, 86400)` 秒 |
+| 空流、心跳、仅角色、错误帧、拒答、截断、传输或写入失败 | 保持停权，不推进受限计数 |
 | 账号目录里没有可用模型 | 不发请求，记录 `no_model`，等下一个间隔 |
 
 探针自身：只打 `/v2/chat/completions`（计费/目录/刷新端点对受限号同样返回 200，拿来探活会得到假阳性）；首条消息必须是 system；`max_tokens=16`；会话 ID 前缀 `restricted-probe-`；带 chat 专属头；不换号、不重试。
@@ -567,8 +569,8 @@ FEFO（先到期先出）明细 + 日均需耗，供首页提醒卡片。
 
 | 端点 | 说明 |
 | --- | --- |
-| `POST /admin/credentials/{id}/restricted-probe` | 立即对指定账号探一次，**不受总开关与间隔限制**（人工意图优先）。响应：`{"ok": bool, "status": int \| null, "code": string \| null, "released": bool, "message": string, "model": string}`；账号不存在回 404 |
+| `POST /admin/credentials/{id}/restricted-probe` | 立即对受限账号探一次，不受自动开关与间隔限制，但不与其它探活重叠，也不向已熔断的站点发请求。响应含 `ok`、`status`、`code`、`released`、`message` 和 `model`；账号不存在回 404 |
 | `GET /admin/restricted-probes` | 排期与最近结果：`{"enabled", "interval_s", "fail_threshold", "backoff_s", "accounts": [{"account_key", "last_at", "fails", "last_status", "last_code", "released_at", "trigger", "message"}]}` |
 
-审计：每次探活记一条 runtime 事件 `credential.restricted_probe`，details 含 `credential`、`trigger`（`auto` / `manual`）、`http_status`、`upstream_code`、`released`、`source="probe"`，因此「探了多少次 / 解封几次」可与真实流量分开统计。探活请求本身不写请求日志、不参与并发与冷却统计。
+审计：`credential.restricted_probe` 记录 `credential`、`status_code`、`code`、`outcome`。`outcome=success` 表示已放行，HTTP 200 不等于成功。探活不写客户端请求日志。
 

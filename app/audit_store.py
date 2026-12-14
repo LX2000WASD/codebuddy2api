@@ -28,6 +28,38 @@ _IDENTIFIER = re.compile(r"^[A-Za-z0-9_.:/@-]{1,160}$")
 # requests in 7 days). A URL is not a secret; the credential-shaped markers below are.
 _SECRET = re.compile(r"(?i)(bearer|sk-|cb-|access[_-]?token|refresh[_-]?token|api[_-]?key|eyJ)")
 
+_HEALTH_STAGES = ("upstream_error", "upstream_sse_error", "upstream_circuit_open")
+_HEALTH_CAUSES = ("restriction", "channel", "access_denied", "shared_outage", "queue_full",
+                  "model_busy", "rate_limit", "quota", "auth", "model", "request", "server", "unknown")
+_HEALTH_ACTIONS = (
+    "credential.enabled", "credential.paused", "credential.reset-cooldown", "credential.restricted_probe",
+    "credential.refresh", "credential.sync", "credential.checkin", "credential.daily-chat", "credential.trial",
+    "credential.travel", "credential.travel-status", "credential.auto_checkin", "credential.auto_travel",
+    "credential.auto_daily_chat", "credential.auto_growth", "credential.growth_auto", "credential.growth_auto_all",
+)
+# A sparse time index narrows failover lookups without duplicating attempts or
+# adding a second write. These literals only select candidates, never evidence.
+_HAS_FAILURE = " OR ".join(f"""instr(payload, '"{stage}"')""" for stage in _HEALTH_STAGES)
+_EVENT_CREDENTIAL = "CASE WHEN json_valid(payload) THEN json_extract(payload,'$.details.credential') END"
+_HEALTH_HISTORY_SQL = f"""
+    SELECT id,started_at,credential,model,outcome,status_code,NULL AS action,payload
+    FROM requests WHERE credential=? AND started_at>=?
+    UNION ALL
+    SELECT id,started_at,credential,model,outcome,status_code,NULL,payload
+    FROM requests INDEXED BY requests_failures
+    WHERE started_at>=? AND credential IS NOT ? AND ({_HAS_FAILURE}) AND instr(payload,?)
+      AND EXISTS (
+        SELECT 1 FROM json_each(CASE WHEN json_valid(payload) THEN payload END,'$.attempts') a
+        WHERE a.type='object' AND json_extract(a.value,'$.credential')=?
+          AND json_extract(a.value,'$.stage') IN ({','.join('?' for _ in _HEALTH_STAGES)})
+      )
+    UNION ALL
+    SELECT id,started_at,NULL,NULL,NULL,NULL,action,payload
+    FROM events WHERE kind IN ('admin','runtime') AND {_EVENT_CREDENTIAL}=? AND started_at>=?
+      AND action IN ({','.join('?' for _ in _HEALTH_ACTIONS)})
+    ORDER BY started_at DESC,id DESC LIMIT 20
+"""
+
 # -- 融合层：延迟分位数与生成速率（tokens/s）的聚合口径 ----------------------
 # 固定延迟直方图桶边界（毫秒）：bucket i 覆盖 [edges[i-1], edges[i])，最后一个桶
 # 覆盖 [51200, +inf)。分位数在桶内线性插值；该口径随聚合持久化，明细清理不
@@ -244,6 +276,64 @@ def safe_attempt(value: Any) -> dict:
     return result
 
 
+def _health_item(row, credential):
+    """Project one retained detail. Never reuse another attempt's failure or usage."""
+    try:
+        payload = json.loads(row["payload"])
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {}
+    action = row["action"]
+    item = {"id": row["id"], "started_at": row["started_at"], "kind": "event" if action else "request"}
+    if action:
+        item["action"] = action
+        details = payload.get("details")
+        if not isinstance(details, dict):
+            return item
+        outcome = details.get("outcome")
+    else:
+        final = row["credential"] == credential
+        outcome = row["outcome"] if final else "error"
+        if final:
+            for key in ("total_tokens", "credit"):
+                if (value := number(payload.get(key))) is not None:
+                    item[key] = value
+        # A recovered error is not the final account's verdict. Older errors
+        # lacking a credential cannot be paired by adjacency across concurrent retries.
+        details = {}
+        attempts = payload.get("attempts")
+        if outcome == "error" and isinstance(attempts, list):
+            for attempt in reversed(attempts):
+                if (isinstance(attempt, dict) and attempt.get("stage") in _HEALTH_STAGES
+                        and attempt.get("credential") == credential):
+                    details = attempt
+                    break
+        if not final and not details:
+            return None
+    if outcome in ("success", "error", "cancelled"):
+        item["outcome"] = outcome
+    model = safe_label(row["model"] or details.get("model"))
+    if model and "@" not in model and not model.endswith(".info") and not model.startswith("/"):
+        item["model"] = model
+    status = number(details.get("status_code"))
+    if status is None and row["credential"] == credential:
+        status = number(row["status_code"])
+    if status is not None:
+        item["status_code"] = status
+    if (retry := number(details.get("retry_after"))) is not None:
+        item["retry_after"] = retry
+    code = details.get("upstream_code")
+    if action == "credential.restricted_probe" and code is None:
+        # New probes use code for both business codes and local error labels.
+        code = details.get("code")
+    if isinstance(code, (str, int)) and re.fullmatch(r"-?[0-9]{1,10}(?:-[0-9]{1,10})?|queue\.full", str(code)):
+        item["upstream_code"] = str(code)
+    if not action and details.get("code") in _HEALTH_CAUSES:
+        item["cause"] = details["code"]
+    return item
+
+
 CREDIT_CHANGES = ("income", "consume", "expire", "adjust")
 
 
@@ -346,8 +436,12 @@ class AuditStore:
             self._db.execute("CREATE TABLE IF NOT EXISTS ingest (id TEXT PRIMARY KEY, kind TEXT NOT NULL, created_at REAL NOT NULL)")
             self._db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, started_at REAL NOT NULL, model TEXT, profile TEXT, credential TEXT, outcome TEXT, status_code INTEGER, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
             self._db.execute("CREATE INDEX IF NOT EXISTS requests_time ON requests(started_at,id)")
+            self._db.execute("CREATE INDEX IF NOT EXISTS requests_credential ON requests(credential,started_at,id)")
+            self._db.execute(f"CREATE INDEX IF NOT EXISTS requests_failures ON requests(started_at,id) WHERE {_HAS_FAILURE}")
             self._db.execute("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, started_at REAL NOT NULL, kind TEXT NOT NULL, action TEXT, payload TEXT NOT NULL, logical_bytes INTEGER NOT NULL)")
             self._db.execute("CREATE INDEX IF NOT EXISTS events_time ON events(started_at,id)")
+            self._db.execute(f"CREATE INDEX IF NOT EXISTS events_credential ON events({_EVENT_CREDENTIAL},started_at,id) "
+                             "WHERE kind IN ('admin','runtime')")
             self._init_accounting()
             self._migrate_attempts()
             for table in ("stats_hourly", "stats_daily", "stats_totals"):
@@ -766,6 +860,8 @@ class AuditStore:
             data = {"id": event_id, "kind": kind, "action": safe_label(action),
                     "started_at": started_at,
                     "details": safe_credit_change(source) if kind == "credit" else safe_attempt(source)}
+            if kind == "admin" and action in _HEALTH_ACTIONS and type(source.get("ok")) is bool:
+                data["details"].setdefault("outcome", "success" if source["ok"] else "error")
             payload = json.dumps(data)
             db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)", (event_id, data["started_at"], kind, data["action"], payload, len(payload.encode()) + 128))
             self._prune()
@@ -832,6 +928,16 @@ class AuditStore:
                     "next_cursor": json.dumps([rows[-1]["started_at"], rows[-1]["id"]]) if more else None,
                     "has_more": more}
         return self._read_run(fetch, {"items": [], "next_cursor": None, "has_more": False, "degraded": True})
+
+    def credential_health_history(self, credential):
+        """One bounded WAL snapshot of a credential's requests, failovers and management events."""
+        def fetch(db):
+            since = time.time() - self.retention_days * 86400
+            rows = db.execute(_HEALTH_HISTORY_SQL, (
+                credential, since, since, credential, json.dumps(credential), credential, *_HEALTH_STAGES,
+                credential, since, *_HEALTH_ACTIONS))
+            return {"items": [item for row in rows if (item := _health_item(row, credential)) is not None]}
+        return self._read_run(fetch, {"items": [], "degraded": True})
 
     def get_request(self, id):
         def fetch(db):

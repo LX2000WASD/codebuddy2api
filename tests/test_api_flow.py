@@ -33,6 +33,9 @@ class RetryAfterParsingTests(unittest.TestCase):
                 self.assertEqual(upstream_io.parse_retry_after(value, now=now), expected)
         self.assertEqual(upstream_io.parse_retry_after(formatdate(now + 1, usegmt=True),
                                                        now=now + 0.25), 1)
+        for date in ("Tuesday, 14-Nov-23 22:13:21 GMT", "Tue Nov 14 22:13:21 2023"):
+            with self.subTest(date=date):
+                self.assertEqual(upstream_io.parse_retry_after(date, now=now), 1)
 
     def test_invalid_expired_and_excessive_values_are_ignored(self):
         now = 1_700_000_000
@@ -42,6 +45,37 @@ class RetryAfterParsingTests(unittest.TestCase):
         for value in values:
             with self.subTest(value=value):
                 self.assertIsNone(upstream_io.parse_retry_after(value, now=now))
+
+    def test_header_priority_is_case_insensitive_and_preserves_zero(self):
+        now = 1_700_000_000
+        date = formatdate(now + 5, usegmt=True)
+        for standard, expected in (("0", 0), (date, 5), ("86401", 2), (f"{date}, {date}", 2)):
+            values = {"X-RaTeLiMiT-Reset": str(now + 10), "retry-AFTER-ms": "1001", "RETRY-after": standard}
+            for headers in (values, httpx.Headers(values)):
+                with self.subTest(headers=headers):
+                    self.assertEqual(upstream_io.parse_retry_headers(headers, now=now + 0.25), expected)
+
+    def test_subsecond_delays_and_epoch_boundaries(self):
+        now = 1_700_000_000.25
+        for value, expected in (("0", 0), (" 1 ", 1), ("1000", 1), ("1001", 2), ("86400000", 86400)):
+            with self.subTest(milliseconds=value):
+                headers = {"Retry-After-Ms": value, "X-RateLimit-Reset": "1700000009"}
+                self.assertEqual(upstream_io.parse_retry_headers(headers, now=now), expected)
+        for value, expected in (("1700000002", 2), ("1700000000250", 0), ("1700000000251", 1),
+                                ("1700000001251", 2), ("1700086400250", 86400), ("1700086400251", None),
+                                ("1700086401", None), ("1700000000249", None), ("1700000000", None)):
+            with self.subTest(reset=value):
+                self.assertEqual(upstream_io.parse_retry_headers({"X-RateLimit-Reset": value}, now=now), expected)
+
+    def test_invalid_nonstandard_hints_fall_through(self):
+        now = 1_700_000_000
+        for value in (None, 42, "", "-1", "+1", "1.5", "1e3", "nan", "２", "1, 2", "1\n", "9" * 200, "86400001"):
+            with self.subTest(value=value):
+                headers = {"Retry-After": "invalid", "Retry-After-Ms": value, "X-RateLimit-Reset": str(now + 3)}
+                self.assertEqual(upstream_io.parse_retry_headers(headers, now=now), 3)
+                self.assertIsNone(upstream_io.parse_retry_headers({"X-RateLimit-Reset": value}, now=now))
+        for headers in (None, {}, {"Other": "13"}):
+            self.assertIsNone(upstream_io.parse_retry_headers(headers, now=now))
 
 
 class GatewayFixture:
@@ -102,6 +136,18 @@ class RetryAfterEndpointTests(GatewayFixture, unittest.TestCase):
         self.assertEqual(response.status_code, 429)
         self.assertLessEqual(int(response.headers["Retry-After"]), 60)
         self.assertGreaterEqual(int(response.headers["Retry-After"]), 55)
+
+    def test_epoch_milliseconds_reach_client_and_model_when_other_hints_are_invalid(self):
+        self.fx.configure(profiles=("cn-cli",))
+        deadline = int(time.time() * 1000) + 60000
+        headers = {"Retry-After": "invalid", "Retry-After-Ms": "-1", "X-RateLimit-Reset": str(deadline)}
+        with self.responder(lambda request: httpx.Response(429, headers=headers, json={"code": 6004})):
+            response = self.fx.client.post("/v1/messages", json=self.fx.payload("messages", stream=False))
+        self.assertEqual(response.status_code, 429)
+        self.assertAlmostEqual(int(response.headers["Retry-After"]), 60, delta=2)
+        until = next(iter(self.fx.pool._model_fail.values()))
+        self.assertGreaterEqual(until, deadline / 1000)
+        self.assertLess(until, deadline / 1000 + 2)
 
     def test_invalid_header_falls_back_to_body_or_default_cooldown(self):
         for reset_seconds in (None, -60, 90):

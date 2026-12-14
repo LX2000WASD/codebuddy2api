@@ -142,6 +142,8 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
 
   max_concurrent: concurrency("p0", { aliases: ["并发", "concurrency", "inflight", "限流"] }),
   max_inflight_per_account: concurrency("p1", { aliases: ["并发", "账号"] }),
+  max_inflight_per_account_cn: concurrency("p1", { aliases: ["并发", "账号", "国内", "CN"] }),
+  max_inflight_per_account_intl: concurrency("p1", { aliases: ["并发", "账号", "国际", "Intl"] }),
   read_timeout: timeout("p1", { unit: "seconds", aliases: ["读取"] }),
   ttfb_timeout: timeout("p1", { unit: "seconds", aliases: ["首字节"] }),
   stream_idle_timeout: timeout("p1", { unit: "seconds", aliases: ["空闲"] }),

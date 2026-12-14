@@ -33,8 +33,9 @@ def _error_body(code, message, request_id="0198f5a6b7c8d9e0f1a2b3c4d5e6f7a8"):
 def test_parse_not_servable_reads_code_field():
     """Match unsupported-model codes only in dedicated response fields."""
     message = f"model [{MODEL}] service info not found"
-    assert converter._parse_not_servable(_error_body(11102, message), 404) == ("11102", message)
-    assert converter._parse_not_servable(_error_body(11102, "no such model"), 400) is not None
+    verdict = converter.classify(404, _error_body(11102, message))
+    assert (verdict.model_code, verdict.message) == ("11102", message)
+    assert converter.classify(400, _error_body(11102, "no such model")).model_code == "11102"
     print("✅ test_parse_not_servable_reads_code_field")
 
 
@@ -52,15 +53,15 @@ def test_parse_not_servable_ignores_other_errors():
         (_error_body(11102, "service info not found"), 429),           # Only 400/404 qualifies.
     ]
     for raw, status in cases:
-        assert converter._parse_not_servable(raw, status) is None, (raw, status)
+        assert converter.classify(status, raw).model_code is None, (raw, status)
     print("✅ test_parse_not_servable_ignores_other_errors")
 
 
 def test_parse_not_servable_reads_wrapped_error_object():
     """Recognize unsupported-model errors inside OpenAI error envelopes."""
     raw = json.dumps({"error": {"code": "11102", "message": "model service info not found"}}).encode()
-    assert converter._parse_not_servable(raw, 404) is not None
-    assert converter._parse_not_servable(b'{"requestId": "11102"}', 404) is None   # IDs are not error codes.
+    assert converter.classify(404, raw).model_code == "11102"
+    assert converter.classify(404, b'{"requestId": "11102"}').model_code is None
     print("✅ test_parse_not_servable_reads_wrapped_error_object")
 
 
@@ -406,14 +407,13 @@ class ModelPermissionTests(_PoolFixture):
     # -- recognition -----------------------------------------------------
 
     def test_11158_is_recognized_as_a_permission_rejection(self):
-        self.assertEqual(converter._parse_not_servable(FORBIDDEN_BODY, 400)[0], "11158")
-        self.assertTrue(converter._is_model_forbidden(FORBIDDEN_BODY, 400))
+        self.assertEqual(converter.classify(400, FORBIDDEN_BODY).model_code, "11158")
 
     def test_the_message_pattern_alone_is_enough(self):
         """Some deployments answer 11158 wording under a different numeric code."""
         body = json.dumps({"code": 40000, "msg": f"model [{MODEL}] is not allowed for user type"}).encode()
-        self.assertEqual(converter._parse_not_servable(body, 400)[0], "40000")
-        self.assertTrue(converter._is_model_forbidden(body, 400))
+        verdict = converter.classify(400, body)
+        self.assertEqual((verdict.code, verdict.model_code), ("40000", "11158"))
 
     def test_ordinary_bad_requests_are_not_permission_rejections(self):
         """A request error must never be replayed against the whole pool."""
@@ -421,22 +421,21 @@ class ModelPermissionTests(_PoolFixture):
                              (json.dumps({"error": {"message": "tools[0] is invalid"}}).encode(), 400),
                              (b"", 400)):
             with self.subTest(body=body[:40], status=status):
-                self.assertFalse(converter._is_model_forbidden(body, status))
-                self.assertFalse(converter._failover_safe(
-                    converter.UpstreamHTTPError(status, body), body))
+                self.assertIsNone(converter.classify(status, body).model_code)
+                self.assertFalse(converter._failover_safe(converter.UpstreamHTTPError(status, body)))
 
     def test_the_widened_400_does_not_leak_to_other_statuses(self):
-        """429/404 already fail over; the permission classification must not change them."""
-        for status in (429, 404, 422):
+        """Only explicit model refusal statuses may create an account plan block."""
+        for status in (429, 403, 422):
             with self.subTest(status=status):
-                self.assertFalse(converter._is_model_forbidden(FORBIDDEN_BODY, status))
+                self.assertIsNone(converter.classify(status, FORBIDDEN_BODY).model_code)
+        self.assertEqual(converter.classify(404, FORBIDDEN_BODY).model_code, "11158")
 
     # -- failover --------------------------------------------------------
 
     def test_11158_fails_over_to_another_account(self):
         """The permission verdict is per account, so the next account must be tried."""
-        self.assertTrue(converter._failover_safe(converter.UpstreamHTTPError(400, FORBIDDEN_BODY),
-                                                 FORBIDDEN_BODY))
+        self.assertTrue(converter._failover_safe(converter.UpstreamHTTPError(400, FORBIDDEN_BODY)))
 
     def test_11158_does_not_take_the_model_away_from_other_accounts(self):
         """One refused plan must not block the model for an account that is allowed."""

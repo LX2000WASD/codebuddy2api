@@ -1,4 +1,28 @@
-import { t } from "./i18n";
+import { t, type MessageKey } from "./i18n";
+
+const causeKeys: Record<string, MessageKey> = {
+  restriction: "cred.cause.restriction",
+  channel: "cred.cause.channel",
+  access_denied: "cred.cause.access_denied",
+  shared_outage: "cred.cause.shared_outage",
+  queue_full: "cred.cause.queue_full",
+  model_busy: "cred.cause.model_busy",
+  rate_limit: "cred.cause.rate_limit",
+  quota: "cred.cause.quota",
+  auth: "cred.cause.auth",
+  model: "cred.cause.model",
+  request: "cred.cause.request",
+  server: "cred.cause.server",
+};
+
+// A status (especially 403) alone does not establish an account restriction.
+export function healthCauseLabel(cause: unknown) {
+  return t(
+    typeof cause === "string" && Object.hasOwn(causeKeys, cause)
+      ? causeKeys[cause]
+      : "cred.cause.unknown",
+  );
+}
 
 type Account = Record<string, unknown>;
 

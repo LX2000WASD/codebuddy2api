@@ -445,14 +445,14 @@ class ControlStore:
         self._update(None, change)
         return True
 
-    def clear_restricted(self, account_key):
-        """Release one account from upstream restriction and re-enable it atomically."""
+    def clear_restricted(self, account_key, *, revision=None):
+        """Release a restriction, optionally only if the probe's policy is still current."""
         _identifier(account_key, "账号指纹")
-        if self.snapshot()["credentials"].get(account_key, {}).get("restricted") is not True:
+        if self.view()["credentials"].get(account_key, {}).get("restricted") is not True:
             return False
         def change(state):
             _released(state["credentials"].setdefault(account_key, {"enabled": True}))
-        self._update(None, change)
+        self._update(revision, change)
         return True
 
     def unbind_credential(self, account_key):
@@ -869,7 +869,10 @@ class ControlStore:
             self._db.execute("DELETE FROM rate_probes WHERE probed_at<?", (cutoff,))
 
     def claim_service_lease(self) -> None:
-        """Mark this process as the running instance so offline tools can refuse to write."""
+        """Publish status for offline tools; the directory lock, not this row, excludes servers.
+
+        A crash may leave even a fresh heartbeat behind. The new lock owner replaces it.
+        """
         now = time.time()
         with self._lock:
             self._db.execute(

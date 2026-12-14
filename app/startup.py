@@ -1,6 +1,8 @@
 """Resolve startup environment and initialize the management account."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
 import io
 import hashlib
 import json
@@ -175,6 +177,95 @@ def resolve_startup_auth(config, args, dotenv_keys=()):
                 (int(legacy is not None), time.time()))
 
 
+class ServiceLockError(RuntimeError):
+    """The data directory cannot be exclusively owned by this service."""
+
+
+def _lock_service_directory(directory):
+    # Match the control store's directory policy without opening or chmod'ing a database.
+    root = Path(os.path.abspath(directory))
+    for parent in (*reversed(root.parents), root):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            parent.mkdir(mode=0o700, exist_ok=True)
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ServiceLockError("数据目录及其父目录必须是实际目录，不能使用符号链接")
+    path = root / ".service.lock"
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, path.lstat()):
+            raise ServiceLockError("服务锁必须是独立的普通文件")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                # Windows allows a byte-range lock beyond EOF. Never write into a live lock.
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise ServiceLockError(
+                    "数据目录已被其他服务实例或离线迁移占用，请先停止已有实例或使用不同的 CODEBUDDY_AUTH_DIR") from None
+            raise
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class ServiceLock:
+    """Hold the same kernel lock through startup, serving and all live maintenance loops.
+
+    Never unlink the file: another opener must always contend on the same inode.
+    The non-inheritable descriptor is also closed on process death or re-exec.
+    """
+
+    def __init__(self, directory):
+        self._directory = directory
+        self._mutex = threading.Lock()
+        self._holders = 0
+
+    def __enter__(self):
+        try:
+            self._fd = _lock_service_directory(self._directory)
+        except OSError as error:
+            raise ServiceLockError("无法锁定数据目录，请检查目录权限和文件系统是否支持文件锁") from error
+        self._holders = 1
+        return self
+
+    def _release(self):
+        with self._mutex:
+            self._holders -= 1
+            if not self._holders:
+                os.close(self._fd)
+
+    def __exit__(self, *exc):
+        self._release()
+
+    def start_worker(self, target, *args, name):
+        # A daemon may still be writing after Server.run returns. Only workers that
+        # actually start take a reference, and no late worker may outlive the lock.
+        def run():
+            with self._mutex:
+                if not self._holders:
+                    return
+                self._holders += 1
+            try:
+                target(*args)
+            finally:
+                self._release()
+
+        thread = threading.Thread(target=run, daemon=True, name=name)
+        thread.start()
+        return thread
+
+
+@contextmanager
 def _install_lease_release(config):
     """Release the running-instance lease before uvicorn re-raises the stop signal.
 
@@ -184,6 +275,7 @@ def _install_lease_release(config):
     """
     store = config.get("control_store")
     if store is None or threading.current_thread() is not threading.main_thread():
+        yield
         return
 
     def release(signum, _frame):
@@ -193,18 +285,22 @@ def _install_lease_release(config):
             signal.signal(signum, signal.SIG_DFL)
             os.kill(os.getpid(), signum)
 
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, release)
+    previous = {sig: signal.signal(sig, release) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def run_server(app, config, *, host, port):
-    _install_lease_release(config)
 
     # Same behavior as uvicorn.run, but keeps the server so a restart can stop it gracefully.
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
     config["server"] = server
     try:
-        server.run()
+        with _install_lease_release(config):
+            server.run()
     except KeyboardInterrupt:
         pass
     finally:

@@ -138,7 +138,7 @@ docker compose run --rm --no-deps -e CODEBUDDY_AUTH_DIR=/data/auth \
 
 成功时值写入与“关闭 Dashboard 提醒”在同一次 revision 内提交；按提示删除 `.env` 中对应行后，这些项改由配置库提供、可在 WebUI 修改。旧版本启动的实例不写租约，升级后首次迁移前请自行确认服务已停止。`config status` 不写库。`--lang zh|en|auto` 决定 CLI 输出语言，并在 `serve`、`login`、`config migrate` 时把界面语言一并保存；见[配置与 CLI](advanced.zh-CN.md#配置与-cli)。
 
-> 审计库为单写者设计：升级新版本前先停止旧实例，不要让两个版本的网关共用同一 auth 目录。
+> 一个数据目录只能运行一个网关。`serve` 在打开数据库、启动后台任务前独占 `.service.lock`，即使监听其他端口，第二个进程也会退出。进程退出或崩溃后系统自动释放锁；锁文件留在目录内属正常现象，不要删除。升级前先停旧实例。离线迁移也遵守此锁，`--force` 只能跳过心跳提示。
 
 ### 升级与数据迁移
 

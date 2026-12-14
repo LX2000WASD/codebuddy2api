@@ -10,6 +10,7 @@ import unittest
 
 from app import config_migration
 from app.control_store import ControlStore
+from app.startup import ServiceLock
 
 
 class ConfigMigrationTests(unittest.TestCase):
@@ -138,6 +139,16 @@ class ConfigMigrationTests(unittest.TestCase):
             config_migration.migrate(cwd=self.root, db=self.db, env_file=self.env, environ={})
         forced = config_migration.migrate(cwd=self.root, db=self.db, env_file=self.env, environ={}, force=True)
         self.assertTrue(forced["written"])
+
+    def test_live_directory_lock_prevents_writes_even_before_the_first_heartbeat(self):
+        options = dict(cwd=self.root, db=self.db, no_env=True, environ={}, language="zh")
+        with ServiceLock(self.auth):
+            self.assertFalse(config_migration.migrate(**options, dry_run=True)["written"])
+            for force in (False, True):
+                with self.assertRaisesRegex(config_migration.MigrationError, "数据目录"):
+                    config_migration.migrate(**options, force=force)
+            self.assertEqual(self.snapshot_settings()["revision"], 0)
+        self.assertTrue(config_migration.migrate(**options)["written"])
 
     def test_key_filter_limits_the_batch(self):
         self.write_env("CODEBUDDY2API_MAX_IMAGES=8\nCODEBUDDY2API_STREAM_MODE=realtime\n")

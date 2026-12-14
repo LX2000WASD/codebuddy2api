@@ -112,6 +112,36 @@ describe("concurrency limit setting", () => {
     );
   });
 
+  it("edits regional overrides independently of a locked default, including zero to inherit", async () => {
+    const limit = { ...maxConcurrent, max: 10000 };
+    page([
+      {
+        ...limit,
+        key: "max_inflight_per_account",
+        label: "单账号在途上限",
+        value: 3,
+        source: "environment",
+        locked: true,
+      },
+      { ...limit, key: "max_inflight_per_account_cn", label: "国内站单账号在途上限", value: 0 },
+      { ...limit, key: "max_inflight_per_account_intl", label: "国际站单账号在途上限", value: 2 },
+    ]);
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} });
+    wrap();
+    fireEvent.click(screen.getByRole("tab", { name: /并发与超时/ }));
+    expect(screen.queryByLabelText("单账号在途上限")).toBeNull();
+    expect(screen.getAllByText(/0 继承公用上限/)).toHaveLength(2);
+    fireEvent.change(screen.getByLabelText("国内站单账号在途上限"), { target: { value: "4" } });
+    fireEvent.change(screen.getByLabelText("国际站单账号在途上限"), { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith("/settings", {
+        revision: 3,
+        values: { max_inflight_per_account_cn: 4, max_inflight_per_account_intl: 0 },
+      }),
+    );
+  });
+
   it("shows the key as externally locked when an environment variable sets it", () => {
     page([{ ...maxConcurrent, source: "environment", locked: true }]);
     wrap();

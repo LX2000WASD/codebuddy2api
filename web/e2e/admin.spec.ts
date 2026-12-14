@@ -153,6 +153,32 @@ async function mockAPI(page: Page, authenticated = true) {
     if (path === "/admin/models/mock-model")
       return send({ error: { message: "配置已更新，请刷新后重试" } }, 409);
     if (path === "/admin/credentials") return send({ credentials: [credential] });
+    if (path === "/admin/credentials/mock-account/health-history")
+      return send({
+        items: [
+          {
+            id: "event",
+            kind: "event",
+            started_at: request.started_at + 1,
+            action: "credential.refresh",
+            outcome: "error",
+            status_code: 403,
+            cause: "access_denied",
+            upstream_code: "ACCESS_DENIED",
+            retry_after: 30,
+          },
+          {
+            id: request.id,
+            kind: "request",
+            started_at: request.started_at,
+            model: "public-" + "long-model-".repeat(12),
+            outcome: request.outcome,
+            status_code: request.status_code,
+            total_tokens: request.total_tokens,
+            credit: request.credit,
+          },
+        ],
+      });
     if (path === "/admin/credentials/export")
       return route.fulfill({
         body: '{"test_fixture":true}',
@@ -275,6 +301,53 @@ test("isolated dashboard, deep routes, model conflict and schema settings", asyn
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(errors).toEqual([]);
 });
+for (const width of [1440, 375]) {
+  const en = width === 375;
+  test.describe(`credential health timeline at ${width}px`, () => {
+    test.use({ viewport: { width, height: 840 }, locale: en ? "en-US" : "zh-CN" });
+    test("opens one request in place and returns focus to the timeline", async ({ page }) => {
+      const mock = await mockAPI(page);
+      await page.goto("/dashboard/routing?section=credentials");
+      const open = page.getByRole("button", { name: en ? "Details" : "详情", exact: true });
+      await expect(open).toBeVisible();
+      const reads = () =>
+        mock.calls
+          .filter(({ path }) => path.endsWith("/health-history") || path.startsWith("/admin/logs"))
+          .map(({ path }) => path);
+      expect(reads()).toEqual([]);
+      await open.click();
+      const timeline = page.getByRole("list", { name: en ? "Health timeline" : "健康时间线" });
+      await expect(timeline).toContainText(en ? "Credential refresh" : "凭证刷新");
+      await expect(timeline).toContainText(en ? "Access denied" : "访问被拒");
+      await expect(timeline).toContainText(en ? "Retry delay: 30s" : "重试等待 30 秒");
+      await expect(timeline).toContainText("420 Token");
+      await expect(timeline).toContainText("0 Credit");
+      await expect(timeline.getByRole("button")).toHaveCount(1);
+      expect(await timeline.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(
+        1,
+      );
+      const trigger = timeline.getByRole("button", {
+        name: en ? "View request details" : "查看请求详情",
+      });
+      await trigger.click();
+      const log = page.getByRole("dialog", {
+        name: en ? "Log details and attempts" : "日志详情与实际尝试",
+      });
+      await expect(log).toContainText("mock-request");
+      await expect(log).toContainText("HTTP 200");
+      await page.keyboard.press("Escape");
+      await expect(log).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+      expect(reads()).toEqual([
+        "/admin/credentials/mock-account/health-history",
+        "/admin/logs/mock-request",
+      ]);
+      await page.keyboard.press("Escape");
+      await expect(open).toBeFocused();
+    });
+  });
+}
+
 test("credential OAuth terminates, upload/export and safe-name deletion are wired", async ({
   page,
 }) => {

@@ -155,7 +155,7 @@ def close(config):
             thread.join(timeout=5)
     if config.get("key_store") is not None:
         config["key_store"].flush_used()
-    for key in ("audit_store", "control_store", "media_store"):
+    for key in ("alert_bus", "audit_store", "control_store", "media_store"):
         store = config.get(key)
         if store is not None:
             store.close()

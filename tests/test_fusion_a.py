@@ -165,7 +165,7 @@ class AuthFailThresholdTests(FusionFixture):
         pool.note_status(cm, 401)
         self.assertAlmostEqual(pool._entries[0]["fail_until"], time.time() + 300, delta=5)
         self.assertEqual(pool.snapshot()[0]["auth_fails"], 1)
-        pool.note_status(cm, 403)
+        pool.note_status(cm, 403, raw=b'{"code":1002,"msg":"token expired"}')
         self.assertEqual(pool.snapshot()[0]["auth_fails"], 2)
         # 第三次连续失败触发禁用：长熔断（默认 3600s），计数清零。
         pool.note_status(cm, 401)
@@ -254,6 +254,32 @@ class UpstreamRestrictionTests(FusionFixture):
 
     def recorded(self, pool, index: int = 0) -> dict:
         return self.control.snapshot()["credentials"].get(pool.entries()[index]["account_key"]) or {}
+
+    def test_only_a_dedicated_account_notice_is_evidence_without_a_code(self):
+        pool, _ = self.pool(("a.info",), ("uid-a",))
+        notice = {"zh": "账号存在异常行为，已被限制使用"}
+        pool.note_status(pool.first(), 403, raw=json.dumps({"actions": [notice]}).encode())
+        self.assertFalse(self.recorded(pool).get("restricted"))
+        pool.note_status(pool.first(), 403, raw=json.dumps({"displayMsg": notice}).encode())
+        self.assertTrue(self.recorded(pool)["restricted"])
+
+    def test_rate_limit_model_pressure_and_account_quota_have_distinct_scopes(self):
+        for code, seconds in ((6004, 600), (14003, 60), (14018, 600)):
+            with self.subTest(code=code):
+                pool, _ = self.pool((f"{code}.info",), (f"uid-{code}",))
+                body = json.dumps({"code": code, "msg": "busy"}).encode()
+                pool.note_status(pool.first(), 429, model="glm-5.3-flash", raw=body)
+                entry = pool.entries()[0]
+                if code == 14018:
+                    deadline = entry["fail_until"]
+                    self.assertEqual(pool._model_fail, {})
+                    pool.note_status(entry["cm"], 429, model="glm-5.3-flash", raw=body, retry_after=1)
+                    self.assertEqual(pool.entries()[0]["fail_until"], deadline)
+                else:
+                    self.assertTrue(pool._healthy(entry))
+                    deadline = pool._model_fail[(entry["id"], "glm-5.3-flash")]
+                self.assertAlmostEqual(deadline - time.time(), seconds, delta=3)
+                self.assertFalse(self.recorded(pool).get("restricted"))
 
     def test_inference_11140_restricts_once_without_stacking_writes(self):
         pool, _ = self.pool(("a.info", "b.info"), ("uid-a", "uid-b"))
@@ -660,7 +686,7 @@ class TransportPenaltyTests(FusionFixture):
         cm = pool.first()
         for _ in range(4):
             pool.note_transport_failure(cm)
-        pool.note_transport_ok(cm)
+        pool.note_model_ok(cm, "glm-5.3-flash")
         self.assertEqual(pool._transport_fails.get(pool._entries[0]["id"], 0), 0)
         self.assertFalse(pool._transport_penalty_active(pool._entries[0]))  # 4 次未达阈值，本无惩罚
         # 计数清零后重新从 1 累计
@@ -732,9 +758,9 @@ class TransportPenaltyTests(FusionFixture):
             for _ in range(3):
                 converter._note_cred_transport_failure(cm)
             self.assertEqual(pool._transport_fails[entry_id], 3)
-            converter._note_cred_transport_ok(cm)
-            self.assertEqual(pool._transport_fails.get(entry_id, 0), 0)
-            converter._note_cred_transport_ok((cm, 7))      # lease tuple unwraps too
+            converter._note_cred_model_ok((cm, cm._generation + 1), "glm-5.3-flash")
+            self.assertEqual(pool._transport_fails[entry_id], 3)
+            converter._note_cred_model_ok((cm, cm._generation), "glm-5.3-flash")
             self.assertEqual(pool._transport_fails.get(entry_id, 0), 0)
 
     def test_mid_stream_failure_feeds_the_transport_counter(self):

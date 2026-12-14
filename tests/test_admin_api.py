@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from app import admin_account
 from app.admin_api import CLEAR_CONFIRMATION, install_admin
 from app.admin_auth import COOKIE_NAME, origin_allowlist, same_origin
+from app.audit_store import AuditStore
 from app.control_store import ControlStore
 from tests.admin_session import login as session_login
 
@@ -826,6 +827,55 @@ class AdminApiTests(unittest.TestCase):
         response = self.client.post("/admin/models/upstream/preview", headers=self.headers, json={})
         self.assertEqual(response.status_code, 400)
         self.assertNotIn("synthetic-secret-token", response.text)
+
+
+class CredentialHealthHistoryTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        control = ControlStore(root / "control.sqlite3")
+        self.addCleanup(control.close)
+        admin_account.save(control, admin_account.new("admin", "synthetic-key", "user"))
+        self.audit = AuditStore(root / "audit.sqlite3")
+        self.addCleanup(self.audit.close)
+        app = FastAPI()
+        gateway = SimpleNamespace(admin_credential_inventory=lambda: [
+            {"account_key": "a", "name": "private.info"}, {"account_key": "b"}])
+        install_admin(app, {"control_store": control, "audit_store": self.audit,
+                            "session_path": root / "sessions.json"}, gateway)
+        self.client = self.enterContext(TestClient(app))
+        self.path = "/admin/credentials/a/health-history"
+
+    def test_requires_session_current_inventory_and_readable_audit(self):
+        self.audit.record_request({"id": "removed", "credential": "gone", "outcome": "error"})
+        self.assertEqual(self.client.get(self.path).status_code, 401)
+        self.assertEqual(self.client.get(self.path, headers={"Authorization": "Bearer synthetic-key"}).status_code, 401)
+        session_login(self.client)
+        for missing in ("gone", "private.info"):
+            self.assertEqual(self.client.get(f"/admin/credentials/{missing}/health-history").status_code, 404)
+        self.assertEqual(self.client.get(self.path).json(), {"items": []})
+        self.audit.close()
+        self.assertEqual(self.client.get(self.path).status_code, 503)
+
+    def test_failover_does_not_transfer_error_or_usage_and_keeps_log_link(self):
+        session_login(self.client)
+        self.audit.record_request({
+            "id": "retry", "credential": "b", "public_model": "chat", "status_code": 200,
+            "outcome": "success", "total_tokens": 15, "credit": 0, "client_ip": "192.0.2.1",
+            "attempts": [{"stage": "upstream_attempt", "credential": "b"},
+                         {"stage": "upstream_error", "credential": "a", "status_code": 429,
+                          "code": "queue_full", "upstream_code": "6021", "retry_after": 0.5,
+                          "upstream_body": "private-message", "upstream_msg": "private.info"},
+                         {"stage": "failover_recovered", "code": "upstream_503"}]})
+        response = self.client.get(self.path)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        log = self.client.get("/admin/logs/retry").json()
+        base = {"id": log["id"], "started_at": log["started_at"], "kind": "request", "model": "chat"}
+        self.assertEqual(response.json(), {"items": [
+            {**base, "outcome": "error", "status_code": 429, "cause": "queue_full",
+             "upstream_code": "6021", "retry_after": 0.5}]})
+        self.assertEqual(self.client.get("/admin/credentials/b/health-history").json(), {"items": [
+            {**base, "outcome": "success", "status_code": 200, "total_tokens": 15, "credit": 0}]})
 
 
 class StorageAdminTests(AdminApiTests):

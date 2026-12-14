@@ -138,7 +138,7 @@ docker compose run --rm --no-deps -e CODEBUDDY_AUTH_DIR=/data/auth \
 
 A successful run writes the values and disables the Dashboard notice in one revision; delete the printed `.env` lines when you want the WebUI to supply them. Instances started before this release write no lease, so confirm the service is stopped once after upgrading. `config status` never writes. `--lang zh|en|auto` selects the CLI output language and, for `serve`, `login` and `config migrate`, also saves the interface language; see [configuration and CLI](advanced.md#configuration-and-cli).
 
-> The audit schema is single-writer: stop the old instance before starting a new version, and never run two gateway versions against one auth directory.
+> One running gateway per data directory. Before opening the stores or starting maintenance, `serve` takes an exclusive OS lock on `.service.lock`. A second process exits even on another port. The OS releases the lock on exit or crash; a leftover file is normal. Do not remove it. Stop the previous version before upgrading. Offline migration also respects this lock; `--force` bypasses only a heartbeat warning.
 
 ### Upgrade and state migration
 

@@ -176,7 +176,10 @@ describe("deriveTrace", () => {
       upstream_http: "normal", // refined to "failed" for 4xx/5xx by toneFor
       intl_image_merge: "normal",
       // terminal failures
-      upstream_http_error: "failed", // converter.py:4304, request fails over
+      upstream_http_error: "failed",
+      upstream_error: "failed",
+      upstream_sse_error: "failed",
+      upstream_circuit_open: "failed",
       transport: "failed", // :4224, the dial never opened
       upstream_queue_full: "failed", // :4245, upstream capacity exhausted
       dsml_rejected: "failed", // :4377, markup seen but not restorable -> 502
@@ -274,6 +277,33 @@ describe("RequestTrace", () => {
     // The dial that came back 429 is a failure, even though the backend never wrote a
     // companion upstream_http_error for it (no business code in the body).
     expect(rendered[1].getAttribute("data-trace-tone")).toBe("failed");
+  });
+
+  it("keeps causes distinct from upstream codes and stream failures distinct from HTTP success", () => {
+    const { container } = render(
+      <RequestTrace
+        attempts={[
+          { stage: "upstream_error", status_code: 403, code: "access_denied" },
+          {
+            stage: "upstream_sse_error",
+            status_code: 200,
+            code: "model_busy",
+            upstream_code: "BUSY",
+          },
+          { stage: "upstream_circuit_open", code: "shared_outage", retry_after: 30 },
+        ]}
+      />,
+    );
+    const [denied, stream, circuit] = steps(container);
+    expect(denied.textContent).toContain("访问被拒");
+    expect(denied.textContent).not.toMatch(/停权|账号限制/);
+    expect(stream.textContent).toContain("上游流式响应出错");
+    expect(stream.textContent).toContain("模型繁忙");
+    expect(stream.textContent).toContain("上游码 BUSY");
+    expect(screen.getByText("HTTP 200").getAttribute("data-tone")).not.toBe("good");
+    expect(circuit.textContent).toContain("上游共享故障");
+    expect(circuit.textContent).toContain("未发起请求");
+    expect(circuit.textContent).toContain("等待 30 秒");
   });
 
   it("scales each bar against the request total", () => {

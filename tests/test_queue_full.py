@@ -4,7 +4,7 @@
 覆盖四件事：
 1. 单账号撞 6021 → 不写 _model_fail、账号 fail_until 不变；
 2. 6 个账号各撞一次 → model_cooldown_until 仍为 None（修复前这里是 600s）；
-3. 客户端拿到 503 + Retry-After: 5（不是 429 + 600），且仍会换号；
+3. 客户端拿到 503 + Retry-After，且不会跨账号重放；
 4. 真正的账号级 429 仍照旧冷却 600s（防改过头）。
 """
 import sys
@@ -57,7 +57,7 @@ class RecognitionTests(unittest.TestCase):
                  b'{"message":"queue full"}')
         for raw in cases:
             with self.subTest(raw=raw):
-                self.assertIsNotNone(converter._parse_queue_full(raw, 429))
+                self.assertEqual(converter.classify(429, raw).kind, "queue_full")
 
     def test_ordinary_rate_limit_bodies_are_not_queue_full(self):
         cases = (b"", b"rate limited", QUOTA_BODY, b'{"code":4290,"msg":"quota"}',
@@ -66,32 +66,26 @@ class RecognitionTests(unittest.TestCase):
                  b'{"message":"full"}')
         for raw in cases:
             with self.subTest(raw=raw):
-                self.assertIsNone(converter._parse_queue_full(raw, 429))
+                self.assertEqual(converter.classify(429, raw).kind, "rate_limit")
 
     def test_only_queue_full_statuses_are_inspected(self):
         for status in (400, 401, 404, 500, 502):
             with self.subTest(status=status):
-                self.assertIsNone(converter._parse_queue_full(QUEUE_FULL_BODY, status))
-        for status in (429, 503):
+                self.assertNotEqual(converter.classify(status, QUEUE_FULL_BODY).kind, "queue_full")
+        for status in (200, 429, 503):
             with self.subTest(status=status):
-                self.assertIsNotNone(converter._parse_queue_full(QUEUE_FULL_BODY, status))
+                self.assertEqual(converter.classify(status, QUEUE_FULL_BODY).kind, "queue_full")
 
     def test_recognition_is_bounded_to_the_response_head(self):
-        """Marker beyond QUEUE_FULL_HEAD must not be scanned; parsing stays bounded."""
-        self.assertEqual(converter.QUEUE_FULL_HEAD, 512)
-        padding = b'{"msg":"' + b"x" * converter.QUEUE_FULL_HEAD + b'queue.full"}'
-        self.assertIsNone(converter._parse_queue_full(padding, 429))
+        padding = b'{"msg":"' + b"x" * 512 + b'queue.full"}'
+        self.assertEqual(converter.classify(429, padding).kind, "rate_limit")
         inside = b'{"msg":"' + b"x" * 32 + b'queue.full"}'
-        self.assertIsNotNone(converter._parse_queue_full(inside, 429))
+        self.assertEqual(converter.classify(429, inside).kind, "queue_full")
 
     def test_malformed_bodies_never_raise(self):
         for raw in (b"{", b"\xff\xfe", b"[" * 5000, b'{"code":{"deep":[1,2,3]}}', b"null"):
             with self.subTest(raw=raw[:16]):
-                converter._parse_queue_full(raw, 429)      # Must not raise.
-
-    def test_failed_recognition_is_the_only_reason_a_test_could_pass(self):
-        """Pin the helper's contract: it is the switch the regressions below rely on."""
-        self.assertIsNotNone(converter._parse_queue_full(QUEUE_FULL_BODY, 429))
+                self.assertEqual(converter.classify(429, raw).kind, "rate_limit")
 
 
 class QueueFullPoolTests(unittest.TestCase):
@@ -161,13 +155,15 @@ class QueueFullPoolTests(unittest.TestCase):
 
 
 class QueueFullClientTests(fixtures.RegionRoutingFixture):
-    """端到端：客户端拿 503 + Retry-After: 5，并且仍会换号。
+    """端到端：容量拒绝只发送一次，客户端拿到 503 和退避提示。
 
     复用夹具的上游桩（保留 host / 身份头 / allowed_profiles 断言），只把生成请求的
     响应体换成 6021，避免另起一套 transport 让断言绕过真实调用链。
     """
 
     queue_full_budget = 0     # 前 N 个生成请求返回 6021，其余正常。
+    queue_headers = None
+    queue_status = 429
 
     def handle_upstream(self, request):
         if self.queue_full_budget and request.url.path == "/v2/chat/completions":
@@ -175,8 +171,7 @@ class QueueFullClientTests(fixtures.RegionRoutingFixture):
             self.assertIn(uid, self.allowed_profiles, "unexpected selected UID")
             self.requests.append(request)
             self.queue_full_budget -= 1
-            return httpx.Response(429, content=QUEUE_FULL_BODY,
-                                  headers={"content-type": "application/json"})
+            return httpx.Response(self.queue_status, content=QUEUE_FULL_BODY, headers=self.queue_headers)
         return super().handle_upstream(request)
 
     def generation_uids(self):
@@ -194,31 +189,24 @@ class QueueFullClientTests(fixtures.RegionRoutingFixture):
         self.assertEqual(entry["fail_until"], 0, "6021 不得熔断账号")
         self.assertEqual(self.pool._model_fail, {}, "6021 不得写模型软冷却")
 
-    def test_queue_full_still_rotates_to_another_account(self):
-        """方案 A：不罚号，但保留换号收益（FAILOVER_CODES 含 503）。"""
+    def test_queue_full_never_replays_even_with_spare_accounts(self):
         self.configure()
         self.allowed_profiles = set(fixtures.PROFILES)
-        self.queue_full_budget = 1
-        with patch.dict(converter.CONFIG, {"failover_max": 1}):
-            response = self.client.post("/v1/chat/completions", json=self.payload(stream=True))
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertIn("ok", response.text)
-        uids = self.generation_uids()
-        self.assertEqual(len(uids), 2, "应当恰好换号重放一次")
-        self.assertEqual(len(set(uids)), 2, "重放必须换凭证")
-        self.assertEqual(self.pool._model_fail, {}, "换号路径也不得留下模型冷却")
-
-    def test_queue_full_exhausts_the_failover_budget_as_503(self):
-        """全池都排队满时，最终对外仍是 503 + 5，而不是 429 + 600。"""
-        self.configure()
-        self.allowed_profiles = set(fixtures.PROFILES)
-        self.queue_full_budget = 99
-        with patch.dict(converter.CONFIG, {"failover_max": 2}):
-            response = self.client.post("/v1/chat/completions", json=self.payload(stream=True))
-        self.assertEqual(response.status_code, 503, response.text)
-        self.assertEqual(response.headers.get("Retry-After"), "5")
-        self.assertEqual(len(self.pool._model_fail), 0)
-        self.assertIsNone(self.pool.model_cooldown_until("shared-model"))
+        for status, headers, delay in ((429, {}, "5"), (503, {"Retry-After-Ms": "9200"}, "10"),
+                                       (429, {"Retry-After": "1"}, "5")):
+            for endpoint in fixtures.GENERATIONS:
+                for stream in (False, True):
+                    with self.subTest(status=status, endpoint=endpoint, stream=stream), \
+                            patch.dict(converter.CONFIG, {"failover_max": 2}):
+                        self.requests.clear()
+                        self.queue_status, self.queue_headers = status, headers
+                        self.queue_full_budget = 1
+                        response = self.client.post("/v1/" + endpoint, json=self.payload(endpoint, stream=stream))
+                        self.assertEqual(response.status_code, 503, response.text)
+                        self.assertEqual(response.headers.get("Retry-After"), delay)
+                        self.assertEqual(len(self.generation_uids()), 1)
+                        self.assertEqual(self.pool._model_fail, {})
+                        self.assertTrue(all(self.pool._healthy(entry) for entry in self.pool.entries()))
 
     def test_real_account_429_still_reaches_the_client_as_429(self):
         """防改过头：真·账号级 429 仍要按 429 冷却。"""
