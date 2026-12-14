@@ -35,7 +35,8 @@ function mockDashboard() {
   return vi.spyOn(api, "get").mockImplementation(async (path) => {
     const query = new URL(String(path), "https://isolated.invalid").searchParams;
     const hourly = query.get("granularity") === "hour" || query.get("days") === "1";
-    return hourly ? fixture("hour", 24) : fixture("day", 7);
+    const days = Number(query.get("days"));
+    return hourly ? fixture("hour", days * 24) : fixture("day", days);
   });
 }
 
@@ -64,17 +65,40 @@ describe("dashboard request budget", () => {
     expect(dashboardCalls(get)).toEqual(["/dashboard?days=7&granularity=auto"]);
   });
 
-  it("loads hourly buckets once the user zooms in", async () => {
+  it("does not keep a previous time window's zoom or hourly subscription", async () => {
+    const get = mockDashboard();
+    render(<Dashboard />);
+    await screen.findByRole("img", { name: "按日用量趋势" });
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    await screen.findByRole("img", { name: "按小时用量趋势" });
+    choose(screen.getByLabelText("统计时间范围"), "30");
+    await screen.findByRole("img", { name: "按日用量趋势" });
+    expect(screen.queryByRole("slider")).toBeNull();
+    expect(dashboardCalls(get)).toEqual([
+      "/dashboard?days=7&granularity=auto",
+      "/dashboard?days=7&granularity=hour",
+      "/dashboard?days=30&granularity=auto",
+    ]);
+  });
+
+  it("leaves scrolling to the page and loads hourly buckets only on explicit zoom", async () => {
     const get = mockDashboard();
     render(<Dashboard />);
     const chart = await screen.findByRole("img", { name: "按日用量趋势" });
-    vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({ left: 0, width: 780 } as DOMRect);
-    // The first zoom is the demand signal for the hourly series.
-    fireEvent.wheel(chart, { deltaY: -100, clientX: 400, cancelable: true, bubbles: true });
+    expect(fireEvent.wheel(chart, { deltaY: -100, cancelable: true })).toBe(true);
+    expect(screen.queryByRole("button", { name: "复位缩放" })).toBeNull();
+    expect(dashboardCalls(get)).toEqual(["/dashboard?days=7&granularity=auto"]);
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
     await waitFor(() =>
       expect(dashboardCalls(get).filter((path) => path.includes("granularity=hour"))).toEqual([
         "/dashboard?days=7&granularity=hour",
       ]),
     );
+    fireEvent.keyDown(chart, { key: "+" });
+    const hourly = await screen.findByRole("img", { name: "按小时用量趋势" });
+    fireEvent.keyDown(hourly, { key: "Escape" });
+    expect(screen.getByRole("img", { name: "按日用量趋势" })).toBeTruthy();
+    expect(screen.queryByRole("slider")).toBeNull();
   });
 });

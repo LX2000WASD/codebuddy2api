@@ -1,3 +1,5 @@
+@use "../design/breakpoints.scss" as bp;
+
 /* A square target the size of a control, so an icon button lines up with the text button
    next to it and never collapses to the width of its glyph. */
 .iconButton {
@@ -26,6 +28,13 @@
 
 .iconButton:active:not(:disabled) {
   background: var(--surface-active);
+}
+
+@include bp.md-down {
+  .iconButton {
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
+  }
 }
 
 .iconButton:disabled {

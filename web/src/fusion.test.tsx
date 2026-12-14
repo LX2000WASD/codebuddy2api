@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { api, invalidateSnapshots } from "./api";
 import { LineChart, StackedBars, type ChartBucket } from "./charts";
 import { countdownText, useDebouncedValue, useOptimisticOverrides } from "./hooks";
 import {
@@ -174,6 +175,38 @@ describe("fusion client", () => {
       useFusionResource("/admin/nope", null, (value) => value as Record<string, unknown>),
     );
     await waitFor(() => expect(failing.result.current.error).toBeTruthy());
+  });
+  it("stops loading on invalidation without a phantom error and can reload", async () => {
+    __setFusionLatency(1000);
+    const { result } = renderHook(() =>
+      useFusionResource("/admin/status", null, (value) => value as Record<string, unknown>),
+    );
+    invalidateSnapshots("/admin/status");
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toBeNull();
+    expect(result.current.data).toBeNull();
+    __setFusionLatency(0);
+    act(() => result.current.reload());
+    await waitFor(() => expect(result.current.data?.service).toBe("codebuddy2api"));
+  });
+  it("finishes an active first read after a concurrent management write", async () => {
+    __setFusionLatency(1000);
+    const { result } = renderHook(() =>
+      useFusionResource("/admin/status", null, (value) => value as Record<string, unknown>),
+    );
+    __setFusionLatency(0);
+    await act(async () => {
+      await api.patch(
+        "/settings",
+        {},
+        {
+          adapter: (config) =>
+            Promise.resolve({ config, data: {}, status: 200, statusText: "OK", headers: {} }),
+        },
+      );
+    });
+    await waitFor(() => expect(result.current.data?.service).toBe("codebuddy2api"));
+    expect(result.current.error).toBeNull();
   });
   it("does not surface abort rejections as phantom errors", async () => {
     const controller = new AbortController();
@@ -421,14 +454,13 @@ describe("Diagnostics page", () => {
     expect(screen.getAllByText(/传输连败出池/)).toHaveLength(1);
   });
 
-  it("falls back to the normal state when an account has no fault at all", async () => {
+  it("only calls an account normal after its last active fault has expired", async () => {
     render(<Diagnostics />);
-    await waitFor(() => expect(screen.getByText("mainland-a.info")).toBeTruthy(), {
-      timeout: 4000,
-    });
-    // Diagnostics.tsx:257-262 — no disabled_reason, no sync_error, zero failures.
-    const row = screen.getByText("mainland-a.info").closest("tr")!;
-    expect(within(row).getByText("正常")).toBeTruthy();
+    const ready = await screen.findByText("expired-cooldown.info", {}, { timeout: 4000 });
+    expect(within(ready.closest("tr")!).getByText("正常")).toBeTruthy();
+    const cooling = within(screen.getByText("mainland-a.info").closest("tr")!);
+    expect(cooling.getByText("模型冷却")).toBeTruthy();
+    expect(cooling.queryByText("正常")).toBeNull();
     // A circuit-broken account explains itself instead of claiming to be normal.
     const broken = screen.getByText("mainland-b.info").closest("tr")!;
     expect(within(broken).queryByText("正常")).toBeNull();

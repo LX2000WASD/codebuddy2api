@@ -1,14 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, type ModelRule } from "./api";
-import { type Job } from "./jobs";
-import {
-  OutputProbeNote,
-  formatEstimate,
-  rateDetails,
-  rateSource,
-  type RateProbeControl,
-} from "./modelRates";
+import { OutputProbeNote, formatEstimate, rateDetails, rateSource } from "./modelRates";
 import { ModelEditor, Models } from "./pages/Models";
 
 afterEach(() => vi.restoreAllMocks());
@@ -76,6 +69,15 @@ describe("rate provenance", () => {
     expect(screen.queryByText("限时免费 0x")).toBeNull();
   });
 
+  it("makes per-product billing evidence readable without hovering over the rate", async () => {
+    page([measured]);
+    render(<Models />);
+    fireEvent.click(await screen.findByRole("button", { name: "模型详情" }));
+    const details = within(screen.getByRole("dialog"));
+    expect(details.getByText("国际 · WorkBuddy · ≈0.037x", { exact: false })).toBeTruthy();
+    expect(details.getByText("507/507 次计费", { exact: false })).toBeTruthy();
+  });
+
   it("shows a manual rate as manual", async () => {
     page([
       {
@@ -103,7 +105,7 @@ describe("output limit probes", () => {
         }}
       />,
     );
-    expect(screen.getByText("32K ⚠")).toBeTruthy();
+    expect(screen.getByText("32K")).toBeTruthy();
     expect(screen.getByText("钳制 33×")).toBeTruthy();
   });
 
@@ -113,7 +115,7 @@ describe("output limit probes", () => {
         probe={{ claimed: 48000, measured: 48000, verdict: "at_least", note: "", tested_at: "" }}
       />,
     );
-    expect(screen.getByText("48K ✓")).toBeTruthy();
+    expect(screen.getByText("实测 48K")).toBeTruthy();
     rerender(
       <OutputProbeNote
         probe={{ claimed: null, measured: null, verdict: "inconclusive", note: "", tested_at: "" }}
@@ -131,33 +133,22 @@ describe("output limit probes", () => {
       },
     });
     render(<Models />);
-    // The probe overlay sits in the max-output cell, and that column starts hidden
-    // (the catalog hides context/output/effort to fit 1280px), so reveal it first.
+    // The saved probe is displayed in the optional max-output column.
     fireEvent.click(await screen.findByRole("button", { name: "列可见性" }));
     fireEvent.click(
       within(screen.getByRole("group", { name: "列可见性" })).getByRole("checkbox", {
         name: "最大输出",
       }),
     );
-    expect(await screen.findByText("32K ⚠")).toBeTruthy();
+    expect(await screen.findByText("32K")).toBeTruthy();
+    expect(screen.getByText("钳制 4.1×")).toBeTruthy();
   });
 });
 
 describe("manual rates and probes", () => {
-  const job = (overrides: Partial<Job>): Job => ({
-    key: "rate-probe",
-    status: "running",
-    total: 1,
-    completed: 0,
-    current: [],
-    results: [],
-    started_at: 1,
-    finished_at: null,
-    meta: { scope: "hy4-preview-f" },
-    ...overrides,
-  });
-  function editor(control: RateProbeControl) {
-    return render(
+  it("saves a per-product manual rate with the rule", async () => {
+    const put = vi.spyOn(api, "put").mockResolvedValue({ data: { revision: 5 } });
+    render(
       <ModelEditor
         model={measured}
         models={[measured]}
@@ -165,14 +156,8 @@ describe("manual rates and probes", () => {
         revision={4}
         onSaved={vi.fn()}
         onClose={vi.fn()}
-        rateProbe={control}
       />,
     );
-  }
-
-  it("saves a per-product manual rate with the rule", async () => {
-    const put = vi.spyOn(api, "put").mockResolvedValue({ data: { revision: 5 } });
-    editor({ job: null, error: null, start: vi.fn() });
     fireEvent.change(screen.getByLabelText("手填倍率 国际 · WorkBuddy"), {
       target: { value: "0.04" },
     });
@@ -186,37 +171,57 @@ describe("manual rates and probes", () => {
     );
   });
 
-  it("starts a background probe and shows its results whenever the drawer is open", () => {
-    const start = vi.fn();
-    const { rerender } = editor({ job: null, error: null, start });
-    fireEvent.click(screen.getByRole("button", { name: "一键探测倍率" }));
-    expect(start).toHaveBeenCalledWith("hy4-preview-f");
-    const props = {
-      model: measured,
-      models: [measured],
-      credentials: [],
-      revision: 4,
-      onSaved: vi.fn(),
-      onClose: vi.fn(),
-    };
-    rerender(<ModelEditor {...props} rateProbe={{ job: job({}), error: null, start }} />);
-    expect(screen.getByRole("button", { name: "探测中…" })).toHaveProperty("disabled", true);
-    const done = job({
-      status: "completed",
-      completed: 1,
-      results: [
-        {
-          model: "hy4-preview-f",
-          profile: "intl-work",
-          ok: true,
-          billed: true,
-          rate: 0.95,
-          message: "已扣费 0.59 积分，对照 glm-5.3-flash（0.06x，扣 0.04）估算 ≈0.95x",
-        },
-        { model: "other", profile: "intl-work", ok: true, billed: false, message: "别的模型" },
-      ],
+  it("keeps the editor open on Escape and probes only the confirmed saved rule", async () => {
+    page([{ ...measured, id: "saved-rule" }]);
+    const post = vi.spyOn(api, "post").mockResolvedValue({
+      data: { key: "rate-probe", status: "running", total: 1, scope: "saved-rule" },
     });
-    rerender(<ModelEditor {...props} rateProbe={{ job: done, error: null, start }} />);
+    render(<Models />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑规则" }));
+    const upstream = screen.getByLabelText("上游 ID");
+    fireEvent.change(upstream, { target: { value: "unsaved-model" } });
+    const trigger = screen.getByRole("button", { name: "一键探测倍率" });
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "确认探测模型倍率？" });
+    expect(dialog.textContent).toContain("hy4-preview-f");
+    expect(dialog.textContent).toContain("每个产品");
+    expect(dialog.textContent).toContain("约 8K token");
+    expect(dialog.textContent).toContain("可能扣除账号积分");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "确认探测模型倍率？" })).toBeNull();
+    expect(screen.getByLabelText("上游 ID")).toHaveProperty("value", "unsaved-model");
+    expect(post).not.toHaveBeenCalled();
+
+    fireEvent.click(trigger);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "开始探测" })));
+    expect(post).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenCalledWith("/models/saved-rule/rate-probe", {});
+    expect(screen.getByRole("button", { name: "探测中…" })).toHaveProperty("disabled", true);
+  });
+
+  it("shows a completed probe's results when the drawer opens", async () => {
+    page([measured], {
+      "/models/rate-probe": {
+        key: "rate-probe",
+        status: "completed",
+        total: 2,
+        completed: 2,
+        scope: "all",
+        results: [
+          {
+            model: "hy4-preview-f",
+            profile: "intl-work",
+            ok: true,
+            billed: true,
+            rate: 0.95,
+            message: "已扣费 0.59 积分，对照 glm-5.3-flash（0.06x，扣 0.04）估算 ≈0.95x",
+          },
+          { model: "other", profile: "intl-work", ok: true, billed: false, message: "别的模型" },
+        ],
+      },
+    });
+    render(<Models />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑规则" }));
     expect(screen.getByText(/对照 glm-5.3-flash/)).toBeTruthy();
     expect(screen.queryByText(/别的模型/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "填入 0.95x" }));
@@ -248,7 +253,7 @@ describe("manual rates and probes", () => {
     expect(screen.getByRole("button", { name: "检测中 3/10" })).toHaveProperty("disabled", true);
   });
 
-  it("starts the catalog-wide rate check from the page header", async () => {
+  it("starts the catalog-wide rate check only once after explicit confirmation", async () => {
     page([measured]);
     const post = vi.spyOn(api, "post").mockResolvedValue({
       data: {
@@ -265,7 +270,23 @@ describe("manual rates and probes", () => {
     });
     render(<Models />);
     const button = await screen.findByRole("button", { name: "一键检测倍率" });
-    await act(async () => fireEvent.click(button));
+    fireEvent.click(button);
+    const dialog = screen.getByRole("dialog", { name: "确认批量检测倍率？" });
+    expect(dialog.textContent).toContain("声明免费（0x）");
+    expect(dialog.textContent).toContain("不受当前筛选或勾选影响");
+    expect(dialog.textContent).toContain("约 8K token");
+    expect(dialog.textContent).toContain("可能扣除账号积分");
+    expect(dialog.textContent).toContain("付费参考模型");
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(post).not.toHaveBeenCalled();
+
+    fireEvent.click(button);
+    const confirm = screen.getByRole("button", { name: "开始探测" });
+    fireEvent.click(confirm);
+    expect(confirm).toHaveProperty("disabled", true);
+    fireEvent.click(confirm);
+    expect(post).toHaveBeenCalledOnce();
     expect(post).toHaveBeenCalledWith("/models/rate-probe", {});
     expect(await screen.findByText(/实测计费 1 · 确认免费 1 · 失败 0/)).toBeTruthy();
   });

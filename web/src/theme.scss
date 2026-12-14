@@ -23,40 +23,42 @@
 :root {
   color-scheme: light;
 
-  /* ===== Neutral scale: fixed in every theme, C <= 0.005 ===== */
-  --n0: #fafbfe;
-  --n1: #f3f4f7;
-  --n2: #e9eaed;
-  --n3: #dddee1;
-  --n4: #cccdd0;
-  --n5: #b0b2b4;
-  --n6: #8b8c8f;
-  --n7: #68696b;
-  --n8: #47484a;
-  --n9: #2d2e30;
-  --n10: #1e1f21;
-  --n11: #141517;
-  --n12: #0b0c0d;
+  /* Fixed neutral scale. Only the selected and interactive roles take a palette hue. */
+  --n0: #ffffff;
+  --n1: #f8f9fb;
+  --n2: #eef1f5;
+  --n3: #e2e6ec;
+  --n4: #cdd3dc;
+  --n5: #afb7c4;
+  --n6: #909aa9;
+  --n7: #606a79;
+  --n8: #414b59;
+  --n9: #2b323e;
+  --n10: #161c26;
+  --n11: #111720;
+  --n12: #0d1118;
 
   /* ===== Chart series: fixed, never palette-tinted ===== */
-  --series-1: #f36634;
-  --series-2: #8d5403;
-  --series-3: #5d9990;
-  --series-4: #1158d2;
-  --series-5: #907afb;
-  --series-6: #8e4088;
+  --series-1: #bd5a13;
+  --series-2: #946206;
+  --series-3: #08837f;
+  --series-4: #1762d5;
+  --series-5: #7058cf;
+  --series-6: #9c4286;
   /* Legacy names: tsx files pass these straight into inline SVG colors. */
   --series-requests: var(--series-4);
   --series-tokens: var(--series-3);
   --series-credit: var(--series-1);
 
-  /* ===== Type scale (6 steps, line heights live with the components) ===== */
-  --fs-11: 11px;
-  --fs-12: 12px;
-  --fs-13: 13px;
-  --fs-15: 15px;
-  --fs-20: 20px;
-  --fs-28: 28px;
+  /* UI scale in rem so browser text preferences apply to dense tables too. */
+  --fs-11: 0.75rem;
+  --fs-12: 0.8125rem;
+  --fs-13: 0.875rem;
+  --fs-15: 0.9375rem;
+  --fs-16: 1rem;
+  --fs-20: 1.25rem;
+  --fs-24: 1.5rem;
+  --fs-28: 1.75rem;
 
   /* ===== Spacing scale (4px base) ===== */
   --space-1: 4px;
@@ -80,7 +82,7 @@
   --duration-micro: 120ms;
   --duration-standard: 180ms;
   --duration-panel: 240ms;
-  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
 
   /* ===== Elevation ===== */
@@ -98,12 +100,12 @@
   --z-popup: 50;
 
   /* ===== Palette seed: the only palette-dependent input ===== */
-  --palette-hue: 145;
-  --hue: var(--palette-hue); /* deprecated alias, kept so old rules keep resolving */
+  --palette-hue: 255;
+  --hue: var(--palette-hue);
 
   /* ===== Accent: seed + mode L/C composed with oklch() ===== */
-  --accent-l: 0.54;
-  --accent-c: 0.16;
+  --accent-l: 0.52;
+  --accent-c: 0.17;
   --accent-hover-d: 0.045;
   --accent-press-d: 0.08;
   /* 0.03 left the "strong" accent at 4.47:1 on a card — under AA for 12px text. */
@@ -120,14 +122,14 @@
     calc(var(--accent-l) - var(--accent-strong-d)) var(--accent-c) var(--palette-hue)
   );
   --on-accent: #ffffff;
-  --accent-subtle: color-mix(in oklab, var(--accent) 12%, var(--surface));
+  --accent-subtle: color-mix(in oklab, var(--accent) 9%, var(--surface));
   --accent-border: color-mix(in oklab, var(--accent) 78%, var(--surface));
 
   /* ===== Surface / text / border roles (light) ===== */
-  --page: var(--n1);
+  --page: var(--n0);
   --surface: var(--n0);
-  --surface-raised: #ffffff;
-  --surface-sunken: var(--n2);
+  --surface-raised: var(--n0);
+  --surface-sunken: var(--n1);
   --surface-hover: var(--n2);
   --surface-active: var(--n3);
   --text: var(--n10);
@@ -140,27 +142,24 @@
   --focus-ring: #076fd6;
 
   /* ===== Semantic triples: fg / bg / border ===== */
-  --success-fg: #054744;
-  --success-bg: #e2e9eb;
-  --success-border: #b0c5c6;
-  --warning-fg: #4e3a06;
-  --warning-bg: #e9e8e5;
-  --warning-border: #c6c1b4;
-  --danger-fg: #77020f;
-  --danger-bg: #ede2e6;
-  --danger-border: #d3b0b6;
-  --info-fg: #482971;
-  --info-bg: #e8e6f0;
-  --info-border: #c5bcd4;
+  --success-fg: #086244;
+  --success-bg: #e7f7ef;
+  --success-border: #b7e5ce;
+  --warning-fg: #844606;
+  --warning-bg: #fff5df;
+  --warning-border: #f2d5a5;
+  --danger-fg: #ad282d;
+  --danger-bg: #fff0ef;
+  --danger-border: #f6c5c6;
+  --info-fg: #204d97;
+  --info-bg: #edf4ff;
+  --info-border: #bed6fc;
 
-  /* ===== Sidebar: the page tinted with the palette, low enough that the
-     sidebar text stays neutral and keeps its contrast (>= 12:1 in all 8). ===== */
-  --sidebar-bg: color-mix(in oklab, var(--accent) 8%, var(--page));
-  --sidebar-active-bg: color-mix(in oklab, var(--accent) 16%, var(--page));
+  --sidebar-bg: var(--surface-sunken);
+  --sidebar-active-bg: color-mix(in oklab, var(--accent) 11%, var(--surface));
   --sidebar-text: var(--text);
   --sidebar-text-muted: var(--text-muted);
-  --sidebar-border: color-mix(in oklab, var(--accent) 14%, var(--border));
-  --sidebar-active-bar: var(--accent);
+  --sidebar-border: var(--line);
 
   /* ===== Legacy names still referenced by ui.module.scss: values only.
      Each one aliases a role, never a raw neutral: --n2 is a fixed light grey, so
@@ -206,11 +205,12 @@
   color-scheme: dark;
 
   /* Only L/C change; the hue still comes from --palette-hue. */
-  --accent-l: 0.64;
-  --accent-c: 0.14;
+  --accent-l: 0.74;
+  --accent-c: 0.13;
   --accent-hover-d: 0.035;
   --accent-press-d: 0.06;
   --accent-subtle: color-mix(in oklab, var(--accent) 18%, var(--surface));
+  --sidebar-active-bg: var(--accent-subtle);
   --accent-border: color-mix(in oklab, var(--accent) 76%, var(--surface));
   /* On the dark *card* (not the page) the accent landed at 4.09:1; lifting lightness a
      step clears AA without turning the accent into a different colour. */
@@ -227,8 +227,8 @@
   --text-muted: var(--n5);
   --text-subtle: var(--n6);
   --text-disabled: var(--n7);
-  --line: var(--n8);
-  --border: var(--n7);
+  --line: #303a47;
+  --border: #46505e;
   --border-strong: var(--n6);
   --focus-ring: #87bafd;
 

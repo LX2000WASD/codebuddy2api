@@ -46,7 +46,7 @@ describe("i18n", () => {
   it("falls back to the key itself when an entry is missing", () => {
     expect(translate("missing.key.entirely")).toBe("missing.key.entirely");
   });
-  it("cycles the interface language with the header toggle", async () => {
+  it("selects an explicit language or follows the system without cycling", async () => {
     const { LanguageToggle } = await import("./appearance");
     render(
       <LanguageProvider>
@@ -55,14 +55,16 @@ describe("i18n", () => {
       </LanguageProvider>,
     );
     expect(screen.getByTestId("probe").textContent).toBe("Overview");
-    fireEvent.click(screen.getByRole("button", { name: /^Language: System/ }));
+    const picker = screen.getByRole("combobox", { name: "Language" });
+    fireEvent.change(picker, { target: { value: "zh" } });
     expect(localStorage.getItem("codebuddy2api.lang")).toBe("zh");
     expect(screen.getByTestId("probe").textContent).toBe("概览");
-    fireEvent.click(screen.getByRole("button", { name: /^界面语言：中文/ }));
-    expect(localStorage.getItem("codebuddy2api.lang")).toBe("en");
-    expect(screen.getByRole("button", { name: /^Language: English/ }).textContent).toBe("EN");
-    fireEvent.click(screen.getByRole("button", { name: /^Language: English/ }));
+    fireEvent.change(screen.getByRole("combobox", { name: "界面语言" }), {
+      target: { value: "system" },
+    });
     expect(localStorage.getItem("codebuddy2api.lang")).toBe("system");
+    act(() => chooseLanguage("en"));
+    expect(picker).toHaveProperty("value", "en");
     expect(screen.getByTestId("probe").textContent).toBe("Overview");
   });
 });

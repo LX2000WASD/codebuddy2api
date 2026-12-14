@@ -1,18 +1,7 @@
-import { useEffect, useState } from "react";
-import { api, errorMessage, object, useSession } from "../api";
+import { useEffect, useId, useState, type FormEvent } from "react";
+import { api, errorMessage, object, statusOf, useSession } from "../api";
 import { t as translate, useT } from "../i18n";
-import {
-  Badge,
-  Button,
-  Cluster,
-  ErrorNotice,
-  Field,
-  Input,
-  Panel,
-  ResourceState,
-  Stack,
-  notify,
-} from "../ui";
+import { Badge, Button, Cluster, ErrorNotice, Field, Input, Skeleton, notify } from "../ui";
 import s from "./Account.module.scss";
 
 type Account = {
@@ -41,113 +30,149 @@ function normalize(value: unknown): Account {
 
 export function AccountPanel() {
   const t = useT();
+  const id = useId();
   const [account, setAccount] = useState<Account | null>(null);
   const [username, setUsername] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmation, setConfirmation] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [action, setAction] = useState<"save" | "revoke" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const [validate, setValidate] = useState(false);
+  const busy = action !== null;
 
-  const load = () => {
-    setLoading(true);
-    setError(null);
+  useEffect(() => {
+    const controller = new AbortController();
     void api
-      .get("/account")
+      .get("/account", { signal: controller.signal })
       .then((response) => {
+        if (controller.signal.aborted) return;
         const data = normalize(response.data);
         setAccount(data);
         setUsername(data.username);
       })
-      .catch((reason: unknown) => setError(errorMessage(reason)))
-      .finally(() => setLoading(false));
-  };
-  useEffect(load, []);
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) setError(errorMessage(reason));
+      });
+    return () => controller.abort();
+  }, [attempt]);
 
-  const changed = account !== null && (username !== account.username || newPassword.length > 0);
-  const save = (event: React.FormEvent) => {
+  const clearPasswords = () => {
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmation("");
+    setValidate(false);
+  };
+  const reload = () => {
+    clearPasswords();
+    setError(null);
+    setConflict(false);
+    setAccount(null);
+    setAttempt((n) => n + 1);
+  };
+  if (!account)
+    return error ? (
+      <ErrorNotice message={error} retry={{ label: t("common.retry"), onClick: reload }} />
+    ) : (
+      <Skeleton variant="card" label={t("common.loading")} />
+    );
+
+  const changed = username !== account.username || newPassword.length > 0;
+  const mismatch = newPassword !== confirmation;
+  const matchesName = Boolean(newPassword) && newPassword === username;
+  const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!account) return;
-    if (newPassword !== confirmation) {
-      setError(t("account.mismatch"));
+    if (!changed || busy || conflict || !currentPassword) return;
+    setError(null);
+    setValidate(true);
+    if (mismatch || matchesName) {
+      const target = event.currentTarget.elements.namedItem(
+        matchesName ? "new-password" : "confirm-new-password",
+      );
+      if (target instanceof HTMLInputElement) target.focus();
       return;
     }
     const body: Record<string, string> = { current_password: currentPassword };
     if (username !== account.username) body.username = username;
     if (newPassword) body.new_password = newPassword;
-    setBusy(true);
-    setError(null);
-    void api
-      .put("/account", body)
-      .then((response) => {
-        const data = object(response.data, t("account.title"));
-        if (typeof data.username !== "string" || typeof data.csrf_token !== "string")
-          throw new Error(t("account.missingCsrf"));
-        useSession.setState({ csrf: data.csrf_token, bootstrap: data.bootstrap === true });
-        setAccount({ ...account, username: data.username, bootstrap: data.bootstrap === true });
-        setUsername(data.username);
-        setCurrentPassword("");
-        setNewPassword("");
-        setConfirmation("");
-        notify({ key: "account-saved", tone: "good", title: t("account.saved") });
-      })
-      .catch((reason: unknown) => setError(errorMessage(reason)))
-      .finally(() => setBusy(false));
+    setAction("save");
+    try {
+      const response = await api.put("/account", body);
+      const data = object(response.data, t("account.title"));
+      if (typeof data.username !== "string" || typeof data.csrf_token !== "string")
+        throw new Error(t("account.missingCsrf"));
+      useSession.setState({ csrf: data.csrf_token, bootstrap: data.bootstrap === true });
+      setAccount({ ...account, username: data.username, bootstrap: data.bootstrap === true });
+      setUsername(data.username);
+      clearPasswords();
+      notify({ key: "account-saved", tone: "good", title: t("account.saved") });
+    } catch (reason) {
+      const stale = statusOf(reason) === 409;
+      setConflict(stale);
+      setError(stale ? t("account.conflict") : errorMessage(reason));
+    } finally {
+      setAction(null);
+    }
   };
 
-  const revokeAll = () => {
-    if (!window.confirm(t("account.revokeConfirm"))) return;
-    setBusy(true);
-    setError(null);
-    void api
-      .delete("/sessions")
-      .then(() =>
-        useSession.setState({
-          status: "anonymous",
-          csrf: null,
-          bootstrap: false,
-          error: null,
-        }),
-      )
-      .catch((reason: unknown) => setError(errorMessage(reason)))
-      .finally(() => setBusy(false));
+  const revokeAll = async () => {
+    if (busy || !window.confirm(t("account.revokeConfirm"))) return;
+    setAction("revoke");
+    setRevokeError(null);
+    try {
+      await api.delete("/sessions");
+      useSession.setState({ status: "anonymous", csrf: null, bootstrap: false, error: null });
+    } catch (reason) {
+      setRevokeError(errorMessage(reason));
+    } finally {
+      setAction(null);
+    }
   };
 
   return (
-    <>
-      <ResourceState loading={loading} error={error && !account ? error : null} reload={load} />
-      {account && (
-        <Stack gap="4">
-          <Panel
-            title={t("account.title")}
-            action={
-              <Badge tone={account.bootstrap ? "warn" : "good"}>
-                {account.bootstrap ? t("account.bootstrapInitial") : t("account.bootstrapChanged")}
-              </Badge>
-            }
-          >
-            <form className={s.form} onSubmit={save}>
+    <div className={s.account}>
+      <section className={s.details}>
+        <Cluster>
+          <h2>{t("account.title")}</h2>
+          <Badge tone={account.bootstrap ? "warn" : "neutral"}>
+            {account.bootstrap ? t("account.bootstrapInitial") : t("account.bootstrapChanged")}
+          </Badge>
+        </Cluster>
+        <form className={s.form} onSubmit={(event) => void save(event)}>
+          <div className={s.pair}>
+            <div className={s.field}>
               <Field label={t("login.username")}>
                 <Input
                   name="username"
                   autoComplete="username"
                   value={username}
                   onChange={(event) => setUsername(event.target.value)}
-                  pattern="[A-Za-z0-9_.-]{1,32}"
+                  aria-describedby={`${id}-username`}
+                  pattern="[A-Za-z0-9_.\-]{1,32}"
+                  maxLength={32}
                   required
+                  disabled={busy}
                 />
               </Field>
-              <Field label={t("common.currentPassword")}>
-                <Input
-                  name="current-password"
-                  type="password"
-                  autoComplete="current-password"
-                  value={currentPassword}
-                  onChange={(event) => setCurrentPassword(event.target.value)}
-                  required
-                />
-              </Field>
+              <p id={`${id}-username`}>{t("account.usernameRule")}</p>
+            </div>
+            <Field label={t("common.currentPassword")}>
+              <Input
+                name="current-password"
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(event) => setCurrentPassword(event.target.value)}
+                required
+                disabled={busy}
+              />
+            </Field>
+          </div>
+          <div className={s.field}>
+            <div className={s.pair}>
               <Field label={t("account.newPassword")}>
                 <Input
                   name="new-password"
@@ -158,6 +183,9 @@ export function AccountPanel() {
                   minLength={8}
                   maxLength={128}
                   placeholder={t("account.passwordHint")}
+                  aria-describedby={`${id}-password`}
+                  invalid={validate && matchesName}
+                  disabled={busy}
                 />
               </Field>
               <Field label={t("account.confirmPassword")}>
@@ -169,31 +197,53 @@ export function AccountPanel() {
                   onChange={(event) => setConfirmation(event.target.value)}
                   minLength={newPassword ? 8 : undefined}
                   maxLength={128}
-                  placeholder={t("account.passwordHint")}
+                  aria-describedby={validate && mismatch ? `${id}-mismatch` : `${id}-password`}
+                  invalid={validate && mismatch}
+                  disabled={busy}
                 />
               </Field>
-              <ErrorNotice message={error} />
-              <Cluster>
-                <Button
-                  type="submit"
-                  variant="primary"
-                  disabled={busy || !changed || !currentPassword}
-                  aria-busy={busy}
-                >
-                  {busy ? t("account.saving") : t("account.save")}
-                </Button>
-              </Cluster>
-            </form>
-          </Panel>
-          <Panel title={t("account.sessionsTitle")} hint={t("account.sessionsHint")}>
-            <Cluster>
-              <Button variant="danger" type="button" disabled={busy} onClick={revokeAll}>
-                {t("account.revokeAll")}
-              </Button>
-            </Cluster>
-          </Panel>
-        </Stack>
-      )}
-    </>
+            </div>
+            <p id={`${id}-password`} className={validate && matchesName ? s.invalid : undefined}>
+              {t("account.passwordRule")}
+            </p>
+            {validate && mismatch && (
+              <p id={`${id}-mismatch`} className={s.invalid} role="alert">
+                {t("account.mismatch")}
+              </p>
+            )}
+          </div>
+          <ErrorNotice
+            message={error}
+            retry={conflict ? { label: t("cfg.reload"), onClick: reload } : undefined}
+          />
+          <div className={s.save}>
+            <p>{t("account.saveImpact")}</p>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy || conflict || !changed || !currentPassword}
+              aria-busy={action === "save"}
+            >
+              {action === "save" ? t("account.saving") : t("account.save")}
+            </Button>
+          </div>
+        </form>
+      </section>
+      <section className={s.sessions}>
+        <div className={s.field}>
+          <h2>{t("account.sessionsTitle")}</h2>
+          <p>{t("account.revokeImpact")}</p>
+          <ErrorNotice message={revokeError} />
+        </div>
+        <Button
+          variant="danger"
+          disabled={busy}
+          aria-busy={action === "revoke"}
+          onClick={() => void revokeAll()}
+        >
+          {t("account.revokeAll")}
+        </Button>
+      </section>
+    </div>
   );
 }

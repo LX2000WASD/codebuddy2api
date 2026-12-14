@@ -103,6 +103,50 @@ describe("independent model routes", () => {
       ),
     );
   });
+  it("keeps candidate input focus and persists a changed automatic group as a manual rule", async () => {
+    const put = vi.spyOn(api, "put").mockResolvedValue({ data: { revision: 5 } });
+    editor({
+      ...rule,
+      routes: [
+        { upstream_id: "source", weight: null, enabled: true, source: "cloud" },
+        { upstream_id: "alt", weight: null, enabled: true, source: "cloud" },
+      ],
+    });
+    fireEvent.click(screen.getByText("多模型路由"));
+    const upstream = screen.getByLabelText("路由 2 的上游模型 ID");
+    upstream.focus();
+    fireEvent.change(upstream, { target: { value: "alt-2" } });
+    expect(document.activeElement).toBe(upstream);
+    fireEvent.change(screen.getByLabelText("路由 2 权重"), { target: { value: "2.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存规则" }));
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        "/models/source",
+        expect.objectContaining({
+          routes: [
+            { upstream_id: "source", weight: null, enabled: true, source: "cloud" },
+            { upstream_id: "alt-2", weight: 2.5, enabled: true, source: "manual" },
+          ],
+        }),
+        expect.anything(),
+      ),
+    );
+  });
+
+  it("does not submit a weighted group whose only positive weight is disabled", () => {
+    const put = vi.spyOn(api, "put");
+    editor({
+      ...rule,
+      routes: [
+        { upstream_id: "source", weight: 0, enabled: true, source: "manual" },
+        { upstream_id: "alt", weight: 2, enabled: false, source: "manual" },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存规则" }));
+    expect(screen.getByRole("alert").textContent).toContain("正权重");
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("aborts an unmounted preview and prevents edits or dismissal while submitting", async () => {
     let resolve!: (value: { data: unknown }) => void;
     const post = vi.spyOn(api, "post").mockReturnValue(

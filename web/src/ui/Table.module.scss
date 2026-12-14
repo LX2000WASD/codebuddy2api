@@ -66,7 +66,7 @@
 .cell {
   padding: var(--space-2) var(--space-3);
   text-align: start;
-  vertical-align: top;
+  vertical-align: middle;
   background: var(--surface);
   border-bottom: var(--hairline) solid var(--line);
 }
@@ -133,9 +133,16 @@
   position: sticky;
   top: var(--table-sticky-top);
   z-index: var(--z-sticky);
-  color: var(--text-subtle);
+  color: var(--text-muted);
+  background: var(--surface-sunken);
   font-size: var(--fs-11);
-  font-weight: var(--fw-medium);
+  font-weight: var(--fw-strong);
+}
+
+@media (hover: hover) {
+  .table tbody tr:hover > .cell {
+    background: var(--surface-sunken);
+  }
 }
 
 .selectCell {
@@ -290,19 +297,30 @@
   gap: var(--space-2);
 }
 
+.cardTools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.cardTools label,
 .cardSort {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  margin: 0;
-  padding: 0;
+  min-height: var(--control-h-touch);
+  padding: 0 var(--space-1);
   color: var(--text-muted);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+
+.cardSort {
   background: none;
   border: 0;
-  font: inherit;
-  font-size: var(--fs-11);
   text-align: start;
-  cursor: pointer;
 }
 
 /* Sorted state is the label's own colour and weight, never a block over the text. */

@@ -1,234 +1,425 @@
 @use "../design/breakpoints.scss" as bp;
 
-/* The overview page's own layout pieces: the panel grid, the two ranking/progress lists,
- * the configuration notice and the footer line. Everything that is a primitive
- * (page frame, panels, tables, buttons, badges) comes from ui/.
- */
+.page {
+  container: overview / inline-size;
+  font-variant-numeric: tabular-nums;
+}
 
-/* Four panels beside each other while there is room for both columns; one column under
- * 1200, where a half-width panel can no longer hold a table without horizontal scroll. */
+.filters {
+  display: grid;
+  grid-template-columns: auto auto max-content;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.filters [role="combobox"] {
+  width: auto;
+}
+
 .grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(288px, 30%);
   gap: var(--space-4);
   min-width: 0;
 }
 
-@include bp.lg-down {
-  .grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-block-size: var(--control-h-sm);
+  color: var(--accent-text-strong);
+  font-size: var(--fs-13);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+  text-underline-offset: var(--space-1);
+  overflow-wrap: anywhere;
 }
 
-/* A select in the page header sizes to its own content.
- *
- * The shared control face sets `width: 100%` so a field fills a form column. In the page
- * header the toolbar is an auto-width flex item, and a 100%-wide child inside it resolves
- * to "one control per line": the three controls stacked into a 287px column and pushed the
- * page title out of the header row. The doubled selector outranks the primitive without
- * `!important` and without depending on stylesheet order. */
-.range.range {
-  inline-size: auto;
-  min-inline-size: var(--control-min-w);
-  max-inline-size: 100%;
+.link:hover,
+.link:focus-visible {
+  text-decoration: underline;
 }
 
-/* The notice is one bordered warning block, not a card: it sits at the top of the page
- * and must not read as a peer of the KPI cards. */
+.link:active {
+  color: var(--accent-pressed);
+}
+
+.link svg,
+.notice > svg,
+.disclosure summary svg,
+.config summary svg {
+  flex: none;
+}
+
 .notice {
   display: flex;
   align-items: flex-start;
-  gap: var(--space-3);
+  gap: var(--space-2);
   min-width: 0;
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-3);
   color: var(--warning-fg);
   background: var(--warning-bg);
   border: var(--hairline) solid var(--warning-border);
   border-radius: var(--radius-block);
-  font-size: var(--fs-12);
+  font-size: var(--fs-13);
   overflow-wrap: anywhere;
 }
 
 .notice > svg {
-  flex-shrink: 0;
+  margin-block-start: var(--space-1);
 }
 
-.noticeBody {
+.notice > button {
+  flex: none;
+}
+
+.config {
+  flex: 1;
+  min-width: 0;
+}
+
+.config summary,
+.disclosure summary {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  list-style: none;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.config summary::-webkit-details-marker,
+.disclosure summary::-webkit-details-marker {
+  display: none;
+}
+
+.config summary {
+  min-block-size: var(--control-h-sm);
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.config summary span {
+  text-decoration: underline;
+  text-underline-offset: var(--space-1);
+}
+
+.config summary svg,
+.disclosure summary svg {
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.config[open] summary svg,
+.disclosure[open] summary svg {
+  transform: rotate(180deg);
+}
+
+.config p {
+  margin-block-start: var(--space-2);
+}
+
+.command {
+  display: block;
+  margin-block: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  color: var(--text);
+  background: var(--surface);
+  border-radius: var(--radius-tag);
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+  user-select: all;
+}
+
+.accounts {
+  display: grid;
   gap: var(--space-2);
   min-width: 0;
 }
 
-.noticeBody p {
-  margin: 0;
-  line-height: var(--lh-base);
-}
-
-/* The command to copy, on its own line so it can be selected in one gesture. */
-.noticeCommand {
-  display: block;
-  min-width: 0;
-  padding: var(--space-1) var(--space-2);
-  background: var(--surface-sunken);
-  border-radius: var(--radius-tag);
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  overflow-wrap: anywhere;
-}
-
-/* Credential health: two facts per row, no inner scroll — the page owns the scroll, so a
- * long list cannot trap the wheel inside a 340px box. */
-.healthList {
+.accountSummary,
+.accountActions,
+.healthRow {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
   min-width: 0;
+}
+
+.accountSummary {
+  color: var(--text-muted);
+  font-size: var(--fs-13);
+}
+
+.attention {
+  color: var(--warning-fg);
+  background: var(--warning-bg);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-tag);
+}
+
+.healthList {
   margin: 0;
   padding: 0;
   list-style: none;
+  min-width: 0;
 }
 
 .healthRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2) var(--space-4);
-  min-width: 0;
-  padding: var(--space-2) 0;
-  border-block-end: var(--hairline) solid var(--line);
+  padding-block: var(--space-3);
+  border-block-start: var(--hairline) solid var(--line);
 }
 
 .healthRow:last-child {
-  border-block-end: 0;
+  border-block-end: var(--hairline) solid var(--line);
 }
 
-.healthIdentity {
+.identity,
+.state {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
   min-width: 0;
-}
-
-.healthIdentity strong {
-  color: var(--text);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
-.healthIdentity small,
-.healthState small {
+.identity {
+  flex: 1 1 45%;
+}
+
+.identity strong {
+  font-weight: var(--fw-medium);
+}
+
+.state {
+  align-items: flex-end;
+  margin-inline-start: auto;
+}
+
+.identity small,
+.state small {
+  font-size: var(--fs-12);
   color: var(--text-muted);
-  font-size: var(--fs-11);
 }
 
-.healthState {
-  display: flex;
+.details {
+  --table-min-width: 100%;
+  min-width: 0;
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+.disclosure + .disclosure {
+  border-block-start: var(--hairline) solid var(--line);
+}
+
+.disclosure summary {
+  min-block-size: var(--control-h-touch);
+  gap: var(--space-2) var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-control);
+}
+
+.disclosure summary:hover {
+  background: var(--surface-hover);
+}
+
+.disclosure summary > strong {
+  font-size: var(--fs-15);
+  font-weight: var(--fw-medium);
+}
+
+.disclosure summary > svg {
+  margin-inline-start: auto;
+  color: var(--text-muted);
+}
+
+.overview {
+  display: inline-flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-/* Share of requests per profile: a labelled progress row, one per product. */
-.distribution {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-.distributionRow {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.distributionHead {
-  display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-1) var(--space-2);
   min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-13);
+}
+
+.overview strong {
+  color: var(--text);
+  font-size: var(--fs-15);
+  font-weight: var(--fw-strong);
+}
+
+.detailsBody {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: minmax(0, 1fr);
+  padding: var(--space-2) var(--space-5) var(--space-5);
+  min-width: 0;
+}
+
+.tokens {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
+.tokens dd {
+  margin: 0;
+}
+
+.tokens dd:first-of-type {
+  color: var(--text);
+  font-size: var(--fs-20);
+  font-weight: var(--fw-strong);
+}
+
+.breakdown {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--space-6);
+}
+
+.breakdown section {
+  min-width: 0;
+}
+
+.breakdown h3 {
+  margin-block-end: var(--space-3);
+}
+
+.rank {
+  margin-inline-end: var(--space-2);
   color: var(--text-muted);
   font-size: var(--fs-12);
 }
 
-.distributionHead strong {
-  color: var(--text);
-  font-weight: var(--fw-medium);
+.distribution {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+  margin-block-end: var(--space-3);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
 }
 
-.distributionHead span {
-  font-variant-numeric: tabular-nums;
+.distribution strong {
+  font-weight: var(--fw-medium);
 }
 
 .distribution progress {
+  grid-column: 1 / -1;
   inline-size: 100%;
   block-size: var(--space-2);
-  overflow: hidden;
-  appearance: none;
-  border: 0;
-  border-radius: var(--radius-full);
   accent-color: var(--accent);
 }
 
-.distribution progress::-webkit-progress-bar {
-  background: var(--surface-sunken);
-}
-
-.distribution progress::-webkit-progress-value {
-  background: var(--accent);
-  border-radius: var(--radius-full);
-}
-
-.distribution progress::-moz-progress-bar {
-  background: var(--accent);
-  border-radius: var(--radius-full);
-}
-
-/* The rank in front of a model name. It is a number, so it keeps the tabular figures and
- * steps back to the muted role instead of competing with the model id. */
-.rank {
-  margin-inline-end: var(--space-2);
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-  font-variant-numeric: tabular-nums;
-}
-
-.modelCell {
-  display: flex;
-  align-items: baseline;
-  min-width: 0;
-}
-
-.modelCell strong {
-  min-width: 0;
-  font-weight: var(--fw-medium);
-  overflow-wrap: anywhere;
-}
-
-/* The generation timestamp: context, not content. */
+.note,
 .updated {
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-  text-align: end;
-  margin: 0;
-}
-
-.muted {
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-}
-
-/* A quiet one-line statement inside a panel body (the balance explanation). */
-.note {
   margin: 0;
   color: var(--text-muted);
-  font-size: var(--fs-11);
+  font-size: var(--fs-12);
   line-height: var(--lh-base);
   overflow-wrap: anywhere;
+}
+
+.updated {
+  text-align: end;
+}
+
+@container overview (width < 700px) {
+  .grid,
+  .breakdown {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .filters {
+    width: 100%;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) max-content;
+  }
+
+  .disclosure summary {
+    padding-inline: var(--space-4);
+  }
+
+  .detailsBody {
+    padding-inline: var(--space-4);
+  }
+}
+
+@container overview (width < 510px) {
+  .disclosure summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: var(--space-1) var(--space-2);
+  }
+
+  .disclosure summary > svg {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .overview {
+    grid-column: 1 / -1;
+    font-size: var(--fs-12);
+  }
+
+  .tokens {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tokens > div {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    column-gap: var(--space-3);
+  }
+
+  .tokens dd {
+    grid-column: 2;
+    text-align: end;
+  }
+
+  .tokens dd:first-of-type {
+    font-size: var(--fs-15);
+  }
+}
+
+@container overview (width < 390px) {
+  .filters {
+    gap: var(--space-1);
+  }
+
+  .filters [role="combobox"] {
+    padding-inline: var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .refreshText {
+    @include bp.visually-hidden;
+  }
+}
+
+@media (pointer: coarse) {
+  .link,
+  .filters button {
+    min-block-size: var(--control-h-touch);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .config summary svg,
+  .disclosure summary svg {
+    transition: none;
+  }
 }

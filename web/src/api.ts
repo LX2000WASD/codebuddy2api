@@ -1,7 +1,7 @@
 import axios from "axios";
 import { installPublicDemoAdapter } from "./publicDemo";
 import { create } from "zustand";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 
 export type RecordValue = Record<string, unknown>;
 export type Session = { authenticated: boolean; csrf_token: string | null; bootstrap?: boolean };
@@ -19,13 +19,33 @@ export const useSession = create<AuthState>(() => ({
 }));
 export const api = axios.create({ baseURL: "/admin", withCredentials: true, timeout: 20000 });
 installPublicDemoAdapter(api);
+function invalidateForWrite(
+  { method, url }: { method?: string; url?: string },
+  completed: boolean,
+) {
+  if (!method || method === "get" || method === "head") return;
+  if (url === "/session") {
+    clearSnapshots();
+    return;
+  }
+  // Evict cached data immediately, but only interrupt live readers once the
+  // write commits. Otherwise their replacement GET can race the same write.
+  snapshots.clear();
+  if (completed) {
+    for (const [key, entry] of inflight) abortShared(key, entry, writeCancellation);
+  }
+}
 api.interceptors.request.use((config) => {
+  invalidateForWrite(config, false);
   const csrf = useSession.getState().csrf;
   if (csrf) config.headers.set("X-CSRF-Token", csrf);
   return config;
 });
 api.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    invalidateForWrite(response.config, true);
+    return response;
+  },
   (error: unknown) => {
     if (axios.isAxiosError(error) && error.response?.status === 401) {
       useSession.setState({ status: "anonymous", csrf: null, bootstrap: false, error: null });
@@ -178,8 +198,8 @@ export async function establishSession(credentials?: {
  * This layer keys a snapshot by request path and reuses it for TTL_MS.
  *
  * Three rules keep it honest:
- *   1. Only GETs are cached. Every mutating verb invalidates the whole cache (see
- *      installWriteInvalidation), so "batch-disable a model, go back to the list"
+ *   1. Only GETs are cached. Every mutating verb invalidates the whole cache,
+ *      so "batch-disable a model, go back to the list"
  *      can never show the pre-write snapshot.
  *   2. reload() always bypasses the TTL — every explicit refresh button is a
  *      forced fetch, never a cache hit.
@@ -208,30 +228,40 @@ type InflightEntry = {
   controller: AbortController;
   refs: number;
   /** Pending "nobody wants this any more" check, cancelled by a re-acquiring caller. */
-  disposal: ReturnType<typeof setTimeout> | null;
+  disposal?: number;
 };
 const inflight = new Map<string, InflightEntry>();
 
-/** Drop every snapshot (and any in-flight bookkeeping). Called on session change. */
-export function clearSnapshots() {
-  snapshots.clear();
-  for (const entry of inflight.values()) {
-    if (entry.disposal !== null) clearTimeout(entry.disposal);
-    entry.controller.abort();
-  }
-  inflight.clear();
+// Only a committed write can ask a mounted reader to replace an interrupted
+// initial load. A session reset revokes even notifications already queued.
+let writeCancellation = new axios.CanceledError();
+
+export function interruptedByWrite(error: unknown) {
+  return error === writeCancellation;
 }
 
-/** Drop the snapshots whose key starts with `prefix` (e.g. "/models"). */
+function abortShared(key: string, entry: InflightEntry, reason = new axios.CanceledError()) {
+  inflight.delete(key);
+  window.clearTimeout(entry.disposal);
+  entry.controller.abort(reason);
+}
+
+/** Drop snapshots and retire matching reads before a new caller can join them. */
 export function invalidateSnapshots(prefix?: string) {
-  if (prefix === undefined) {
-    snapshots.clear();
-    return;
+  if (prefix === undefined) snapshots.clear();
+  else {
+    for (const key of snapshots.keys()) {
+      if (key.startsWith(prefix)) snapshots.delete(key);
+    }
   }
-  // Copy the keys first: deleting from a Map while iterating it is undefined behaviour.
-  for (const key of Array.from(snapshots.keys())) {
-    if (key.startsWith(prefix)) snapshots.delete(key);
+  for (const [key, entry] of inflight) {
+    if (prefix === undefined || key.startsWith(prefix)) abortShared(key, entry);
   }
+}
+
+export function clearSnapshots() {
+  writeCancellation = new axios.CanceledError();
+  invalidateSnapshots();
 }
 
 /**
@@ -248,7 +278,7 @@ export function snapshotAge(key: string): { fetchedAt: number; ageMs: number } |
 /** A fresh snapshot, or null when it is missing or older than ttlMs. */
 export function sharedSnapshot(key: string, ttlMs = SNAPSHOT_TTL_MS): Snapshot | null {
   const snapshot = snapshots.get(key);
-  if (!snapshot) return null;
+  if (!snapshot || ttlMs <= 0) return null;
   return Date.now() - snapshot.fetchedAt <= ttlMs ? snapshot : null;
 }
 
@@ -259,7 +289,7 @@ export function rememberSnapshot(key: string, data: unknown) {
 /**
  * Joins (or starts) the shared GET for `key` and returns its promise.
  *
- * Every caller must pair this with `releaseShared(key)` when it stops caring — on
+ * Every caller must pair this with `releaseShared(key, promise)` when it stops caring — on
  * unmount, or when a newer request supersedes it. The last release aborts the
  * underlying request after a short grace period, so a StrictMode remount (cleanup
  * then immediate remount) re-joins the same request instead of killing and refetching
@@ -273,42 +303,51 @@ export function acquireShared(
   if (existing) {
     // A remount that lands inside the grace period cancels the pending disposal:
     // this request is wanted again.
-    if (existing.disposal !== null) {
-      clearTimeout(existing.disposal);
-      existing.disposal = null;
+    if (existing.disposal !== undefined) {
+      window.clearTimeout(existing.disposal);
+      existing.disposal = undefined;
     }
     existing.refs += 1;
     return existing.promise;
   }
   const controller = new AbortController();
-  const entry: InflightEntry = {
-    promise: start(controller.signal),
-    controller,
-    refs: 1,
-    disposal: null,
-  };
+  // Adapters may finish after abort, even successfully. Commit exactly once,
+  // here at the request boundary, never in an individual consumer's callback.
+  const { signal } = controller;
+  const promise = start(signal).then(
+    (data) => {
+      signal.throwIfAborted();
+      rememberSnapshot(key, data);
+      return data;
+    },
+    (error: unknown) => {
+      // Axios and the fusion client wrap aborts in their own error classes.
+      if (interruptedByWrite(signal.reason)) throw writeCancellation;
+      throw error;
+    },
+  );
+  const entry: InflightEntry = { promise, controller, refs: 1 };
   inflight.set(key, entry);
-  void entry.promise
-    .catch(() => undefined)
-    .finally(() => {
-      if (inflight.get(key) === entry) inflight.delete(key);
-    });
-  return entry.promise;
+  const settled = () => {
+    if (inflight.get(key) !== entry) return;
+    window.clearTimeout(entry.disposal);
+    inflight.delete(key);
+  };
+  void promise.then(settled, settled);
+  return promise;
 }
 
-/** Releases one caller's interest in a shared GET (see acquireShared). */
-export function releaseShared(key: string) {
+/** A late cleanup must never release the next request for the same key. */
+export function releaseShared(key: string, request: Promise<unknown>) {
   const entry = inflight.get(key);
-  if (!entry) return;
+  if (entry?.promise !== request) return;
   entry.refs -= 1;
-  if (entry.refs > 0 || entry.disposal !== null) return;
+  if (entry.refs > 0 || entry.disposal !== undefined) return;
   // Grace period, not an immediate abort: React StrictMode unmounts and remounts the
   // same effect synchronously, and aborting here would kill the request the remount
   // is about to re-join (the exact bug this whole layer was rewritten to fix).
-  entry.disposal = setTimeout(() => {
-    if (entry.refs > 0) return;
-    if (inflight.get(key) === entry) inflight.delete(key);
-    entry.controller.abort();
+  entry.disposal = window.setTimeout(() => {
+    if (inflight.get(key) === entry) abortShared(key, entry);
   }, 0);
 }
 
@@ -317,24 +356,19 @@ export function sharedInflight(key: string): Promise<unknown> | null {
   return inflight.get(key)?.promise ?? null;
 }
 
-/** Reads a snapshot ignoring its age (the `cache: true` seed path). */
-function readAnySnapshot<T>(path: string, normalize: (value: unknown) => T): T | null {
-  const snapshot = snapshots.get(path);
-  return snapshot ? normalize(snapshot.data) : null;
-}
+type ResourceState = {
+  path: string;
+  snapshot: Snapshot | null;
+  refreshing: boolean;
+  error: string | null;
+};
 
-/**
- * Writes invalidate instead of patching: we never guess which paths a mutation
- * touched. Hooking axios (rather than each page) means a new page cannot forget.
- */
-function installWriteInvalidation() {
-  api.interceptors.request.use((config) => {
-    const method = (config.method ?? "get").toUpperCase();
-    if (method !== "GET" && method !== "HEAD") clearSnapshots();
-    return config;
-  });
+function initialResource(path: string, cache: boolean, ttlMs: number): ResourceState {
+  const fresh = sharedSnapshot(path, ttlMs);
+  // Only cache:true may paint a stale value while revalidating it.
+  const snapshot = fresh ?? (cache ? snapshots.get(path) : null) ?? null;
+  return { path, snapshot, refreshing: !fresh, error: null };
 }
-installWriteInvalidation();
 
 // A new session means new data: never serve the previous user's snapshot.
 useSession.subscribe((state, prev) => {
@@ -345,87 +379,90 @@ export function useResource<T>(
   normalize: (value: unknown) => T,
   options?: { cache?: boolean; ttlMs?: number },
 ) {
-  // `cache: true` only seeds the first render synchronously, so a remount paints the
-  // previous payload instead of a spinner. It no longer forces a refetch: whether a
-  // snapshot is still fresh is decided by the TTL below, in exactly one place.
-  const seed = options?.cache ? snapshots.get(path)?.data : undefined;
-  const [state, setState] = useState<{
-    path: string;
-    data: T | null;
-    loading: boolean;
-    refreshing: boolean;
-    error: string | null;
-  }>({
-    path,
-    data: seed === undefined ? null : normalize(seed),
-    loading: seed === undefined,
-    refreshing: true,
-    error: null,
-  });
-  const [revision, setRevision] = useState(0);
-  const reload = useCallback(() => setRevision((v) => v + 1), []);
+  const cache = options?.cache ?? false;
   const ttlMs = options?.ttlMs ?? SNAPSHOT_TTL_MS;
+  const [state, setState] = useState(() => initialResource(path, cache, ttlMs));
+  const [revision, setRevision] = useState(0);
+  const [interruption, setInterruption] = useState(0);
+  const lastRevision = useRef(revision);
+  const reload = useCallback(() => setRevision((v) => v + 1), []);
+  const onFailure = useEffectEvent((error: unknown) => {
+    if (interruptedByWrite(error) && (state.path !== path || !state.snapshot)) {
+      // Unlike a manual reload, recovery can reuse another reader's new data.
+      setInterruption((value) => value + 1);
+      return;
+    }
+    const cancelled =
+      axios.isCancel(error) || (axios.isAxiosError(error) && error.code === "ERR_CANCELED");
+    setState((prev) => ({
+      ...prev,
+      refreshing: false,
+      error: cancelled ? null : errorMessage(error),
+    }));
+  });
+
   useEffect(() => {
-    const controller = new AbortController();
-    const cachedForPath = options?.cache ? snapshots.get(path)?.data : undefined;
-    // Keep same-path data (or a cached snapshot) on screen during refresh;
-    // clear stale data when switching to a different path without a cache hit.
+    // A refresh forces this read only, not subsequent path or option changes.
+    const force = revision !== lastRevision.current;
+    lastRevision.current = revision;
+    const fresh = force ? null : sharedSnapshot(path, ttlMs);
+    if (fresh) {
+      setState((prev) =>
+        prev.path === path && prev.snapshot === fresh && !prev.refreshing && !prev.error
+          ? prev
+          : { path, snapshot: fresh, refreshing: false, error: null },
+      );
+      return;
+    }
     setState((prev) => {
-      const data =
-        prev.path === path
-          ? prev.data
-          : cachedForPath === undefined
-            ? null
-            : normalize(cachedForPath);
-      return { path, data, loading: data === null, refreshing: true, error: null };
+      if (prev.path === path && prev.refreshing) return prev;
+      const snapshot = prev.path === path ? prev.snapshot : cache ? snapshots.get(path) : null;
+      return { path, snapshot: snapshot ?? null, refreshing: true, error: null };
     });
-    // An explicit reload (revision > 0) is a forced fetch: the user pressed refresh,
-    // so the TTL must never answer with the very snapshot they are replacing.
-    const snapshot = revision === 0 ? sharedSnapshot(path, ttlMs) : null;
-    // `held` tracks whether this effect still owns a reference on the shared request,
-    // so cleanup releases exactly once (and never releases a snapshot hit).
-    let held = false;
-    const request = snapshot
-      ? Promise.resolve(snapshot.data)
-      : (() => {
-          held = true;
-          return acquireShared(path, (signal) =>
-            api.get<unknown>(path, { signal }).then((response) => {
-              rememberSnapshot(path, response.data);
-              return response.data;
-            }),
-          );
-        })();
-    void request
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        setState({ path, data: normalize(data), loading: false, refreshing: false, error: null });
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        setState((prev) => ({
-          path,
-          data: prev.path === path ? prev.data : null,
-          loading: false,
-          refreshing: false,
-          error: errorMessage(error),
-        }));
-      });
+    let active = true;
+    const session = writeCancellation;
+    const request = acquireShared(path, (signal) =>
+      api.get<unknown>(path, { signal }).then((response) => response.data),
+    );
+    void request.then(
+      () => {
+        if (!active) return;
+        const snapshot = snapshots.get(path);
+        // A write can also evict the committed snapshot between the shared
+        // promise settling and this subscriber's continuation running.
+        if (!snapshot || session !== writeCancellation) {
+          onFailure(session);
+          return;
+        }
+        setState({ path, snapshot, refreshing: false, error: null });
+      },
+      (error: unknown) => {
+        if (active) onFailure(error);
+      },
+    );
     return () => {
-      // Unmount only says "I no longer care": the caller-side controller stops the
-      // setState, and releaseShared decides whether the request itself may die.
-      controller.abort();
-      if (held) releaseShared(path);
+      active = false;
+      releaseShared(path, request);
     };
-  }, [path, revision, normalize, options?.cache, ttlMs]);
-  const currentData =
-    state.path === path ? state.data : options?.cache ? readAnySnapshot(path, normalize) : null;
+  }, [path, revision, interruption, cache, ttlMs]);
+
+  const current = state.path === path ? state : initialResource(path, cache, ttlMs);
+  const { snapshot, refreshing } = current;
+  // Parsers are consumer-specific (e.g. the credentials table and sidebar).
+  // Re-projecting a snapshot never starts a GET, even with an inline parser.
+  const parsed = useMemo(() => {
+    if (!snapshot) return { data: null, error: null };
+    try {
+      return { data: normalize(snapshot.data), error: null };
+    } catch (error) {
+      return { data: null, error: errorMessage(error) };
+    }
+  }, [snapshot, normalize]);
   return {
-    data: currentData,
-    loading: state.path === path ? state.loading : !options?.cache,
-    // True during every fetch, including reloads that keep the previous data on screen.
-    refreshing: state.path === path ? state.refreshing : true,
-    error: state.path === path ? state.error : null,
+    data: parsed.data,
+    loading: refreshing && parsed.data === null,
+    refreshing,
+    error: refreshing ? null : (current.error ?? parsed.error),
     reload,
   };
 }

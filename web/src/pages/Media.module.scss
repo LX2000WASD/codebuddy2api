@@ -1,14 +1,10 @@
 @use "../design/breakpoints.scss" as bp;
 
-/* The media page: the unconfigured banner, the four KPI tiles, the tab bar, the asset
- * grid and the task table.
- *
- * The tab bar is a tablist whose selected tab paints itself (colour + an underline on its
- * own border). The old bar mounted components.tsx's SegmentThumb: an absolutely positioned
- * opaque block with no z-index, which is the mechanism behind P1-1, and it was only
- * harmless here because ui.module.scss hid it inside .tabs. Nothing is layered over these
- * labels, so that defect cannot come back with the selector.
- */
+.results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
 
 .banner {
   display: flex;
@@ -34,25 +30,6 @@
   overflow-wrap: anywhere;
 }
 
-/* Four tiles, so the column count is pinned instead of following the width: an auto-fitting
-   grid puts three on the first row and leaves the fourth alone on the second at 1024 (the
-   orphan row of P2-3). 4 / 2 never produces a single-tile row, and two tiles still fit a
-   390px viewport. */
-.stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-@include bp.lg-down {
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-/* The usage meter inside the first tile. Extra of Stat is a row, so the bar fills what the
-   chips next to it leave. */
 .meter {
   flex: 1 1 auto;
   min-width: 0;

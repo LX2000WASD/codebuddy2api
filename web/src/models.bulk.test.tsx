@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, type ModelLock, type ModelRule } from "./api";
 import { AvailabilityCell, Models, bulkPayload, locksForModel, worstLock } from "./pages/Models";
+import { choose } from "./test-utils";
 
 /** Account-bound row: replaying it must keep the binding list intact. */
 const bound: ModelRule = {
@@ -88,7 +89,10 @@ beforeEach(() => {
     /* ignore */
   }
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 async function selectRow(name: string) {
   fireEvent.click(await screen.findByRole("checkbox", { name: `选择 ${name}` }));
@@ -207,6 +211,47 @@ describe("bulk enable/disable", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
+  it("retains manual prices and route weights without pinning untouched catalog groups", async () => {
+    const routes = [
+      { upstream_id: "a", weight: 3, enabled: true, source: "manual" as const },
+      { upstream_id: "b", weight: 1, enabled: true, source: "cloud" as const },
+    ];
+    const credits_override = { "intl-work": 0.1 };
+    mockApi([
+      { ...bound, routes, credits_override },
+      { ...orphan, routes: [{ upstream_id: "b", weight: null, enabled: true, source: "builtin" }] },
+    ]);
+    const put = vi
+      .spyOn(api, "put")
+      .mockResolvedValueOnce({ data: { revision: 8 } })
+      .mockResolvedValueOnce({ data: { revision: 9 } });
+    render(<Models />);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "全选当前列表" }));
+    fireEvent.click(screen.getByRole("button", { name: "批量停用" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认停用" }));
+    await screen.findByText("已停用 2 个模型。");
+    expect(put.mock.calls[0][1]).toMatchObject({ enabled: false, routes, credits_override });
+    expect(put.mock.calls[1][1]).not.toHaveProperty("routes");
+  });
+
+  it("separates unavailable, unreported and disabled rows and warns about hidden selections", async () => {
+    mockApi([bound, orphan, off, { ...legacy, available_credentials: undefined }]);
+    render(<Models />);
+    await selectRow("public-a");
+    const status = screen.getByRole("combobox", { name: "筛选可用性" });
+    choose(status, "unavailable");
+    expect(screen.getByText("public-b")).toBeTruthy();
+    expect(screen.queryByText("public-c")).toBeNull();
+    expect(screen.queryByText("public-d")).toBeNull();
+    expect(screen.getByText("含 1 个筛选外的模型")).toBeTruthy();
+    choose(status, "unknown");
+    expect(screen.getByText("public-d")).toBeTruthy();
+    expect(screen.queryByText("public-b")).toBeNull();
+    choose(status, "disabled");
+    expect(screen.getByText("public-c")).toBeTruthy();
+    expect(screen.queryByText("public-d")).toBeNull();
+  });
+
   it("builds a complete PUT body and nulls empty region/profile", () => {
     expect(bulkPayload(orphan, true, 4)).toEqual({
       revision: 4,
@@ -299,6 +344,36 @@ describe("column visibility", () => {
     render(<Models />);
     await screen.findByText("public-a");
     expect(screen.getByRole("columnheader", { name: "上下文窗口" })).toBeTruthy();
+  });
+
+  it("keeps the selected columns and row actions when switching from table to phone", async () => {
+    vi.stubGlobal("innerWidth", 1024);
+    mockApi([
+      {
+        ...bound,
+        metadata_by_profile: { "intl-work": [{ id: "upstream-a", maxInputTokens: 192000 }] },
+      },
+    ]);
+    render(<Models />);
+    await screen.findByText("public-a");
+    fireEvent.click(screen.getByRole("button", { name: "列可见性" }));
+    const picker = within(screen.getByRole("group", { name: "列可见性" }));
+    fireEvent.click(picker.getByRole("checkbox", { name: "上下文窗口" }));
+    fireEvent.click(picker.getByRole("checkbox", { name: "近 7 天健康" }));
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("columnheader", { name: "上下文窗口" })).toBeTruthy();
+    expect(screen.queryByRole("columnheader", { name: "近 7 天健康" })).toBeNull();
+
+    vi.stubGlobal("innerWidth", 390);
+    fireEvent(window, new Event("resize"));
+    const card = within(screen.getByRole("list", { name: "模型目录" }));
+    expect(card.getByText("192K")).toBeTruthy();
+    expect(card.queryByText("近 7 天健康")).toBeNull();
+    expect(card.getByRole("button", { name: "编辑规则" })).toBeTruthy();
+    fireEvent.click(card.getByRole("button", { name: "模型详情" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("图片：支持")).toBeTruthy();
+    expect(dialog.getByText("严格绑定 2 个账号，不越界回退。")).toBeTruthy();
   });
 
   it("closes the menu with Escape and returns focus to the trigger", async () => {

@@ -133,22 +133,122 @@ describe("API key management", () => {
       target: { value: "Renamed key" },
     });
     fireEvent.click(screen.getByLabelText("启用", { exact: true }));
+    fireEvent.change(screen.getByLabelText("RPM"), { target: { value: "30" } });
     fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
     await waitFor(() =>
       expect(patch).toHaveBeenCalledWith(`/keys/${standard.id}`, {
         version: 3,
         name: "Renamed key",
         enabled: false,
-        expires_at: null,
-        ip_allow: null,
-        rpm: null,
-        models: null,
+        rpm: 30,
       }),
     );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.click(screen.getByRole("button", { name: "轮换" }));
     await waitFor(() =>
       expect(post).toHaveBeenCalledWith(`/keys/${standard.id}/rotate`, { version: 3 }),
     );
     expect(await screen.findByText("cb-rotated-secret")).toBeTruthy();
+  });
+
+  it("copies the selected protocol URL without requesting any key", async () => {
+    const post = vi.spyOn(api, "post");
+    render(<Keys />);
+    fireEvent.click(screen.getByRole("button", { name: "复制地址" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(`${window.location.origin}/v1`));
+    fireEvent.change(screen.getByLabelText("客户端协议"), { target: { value: "anthropic" } });
+    fireEvent.click(screen.getByRole("button", { name: "复制地址" }));
+    await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(window.location.origin));
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("finds a key by prefix and copies without placing the secret on the page", async () => {
+    const post = vi.spyOn(api, "post").mockResolvedValue({ data: { secret: "cb-private" } });
+    mockResource({
+      external: null,
+      items: [
+        standard,
+        { ...standard, id: "another", name: "Dev key", prefix: "cb-test", masked: null },
+      ],
+    });
+    render(<Keys />);
+    fireEvent.change(screen.getByLabelText("搜索名称、密钥前缀或 ID"), {
+      target: { value: "CB-AB" },
+    });
+    expect(screen.queryByText("Dev key")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "复制" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("cb-private"));
+    expect(post).toHaveBeenCalledWith(`/keys/${standard.id}/reveal`);
+    expect(screen.queryByText("cb-private")).toBeNull();
+  });
+
+  it("allows disabling an expired key without changing the expiration or an unavailable model", async () => {
+    mockResource({
+      external: null,
+      items: [{ ...standard, expires_at: 1700000030.5, models: ["old-model"] }],
+    });
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} });
+    render(<Keys />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    expect(screen.getByRole("checkbox", { name: "old-model" })).toHaveProperty("checked", true);
+    fireEvent.click(screen.getByLabelText("启用", { exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith(`/keys/${standard.id}`, {
+        version: 3,
+        enabled: false,
+      }),
+    );
+  });
+
+  it("revokes the last allowed model without opening access to all others", async () => {
+    mockResource({ external: null, items: [{ ...standard, models: ["old-model"] }] });
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} });
+    render(<Keys />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("checkbox", { name: "old-model" }));
+    expect(dialog.getByText("保存后此密钥不能调用任何模型。")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "保存更改" }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith(`/keys/${standard.id}`, { version: 3, models: [] }),
+    );
+  });
+
+  it("does not silently grant access when editing a key with no allowed models", async () => {
+    mockResource({ external: null, items: [{ ...standard, models: [] }] });
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} });
+    render(<Keys />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText("0 个模型")).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "允许全部模型" }));
+    fireEvent.click(dialog.getByRole("button", { name: "保存更改" }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith(`/keys/${standard.id}`, {
+        version: 3,
+        models: null,
+      }),
+    );
+  });
+
+  it("never offers reveal or copy for an admin key and confirms removal with its version", async () => {
+    mockResource({ external: null, items: [{ ...standard, type: "admin", masked: null }] });
+    const remove = vi.spyOn(api, "delete").mockResolvedValue({ data: {} });
+    vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    render(<Keys />);
+    expect(screen.queryByRole("button", { name: "查看" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "复制" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const button = screen.getByRole("button", { name: "删除" });
+    fireEvent.click(button);
+    expect(remove).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await waitFor(() =>
+      expect(remove).toHaveBeenCalledWith(`/keys/${standard.id}`, {
+        data: { version: 3 },
+      }),
+    );
   });
 });

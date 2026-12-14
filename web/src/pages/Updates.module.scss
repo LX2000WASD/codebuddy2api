@@ -21,21 +21,6 @@
   line-height: var(--lh-base);
 }
 
-/* Four tiles, pinned to 4 / 2 columns: the auto-fitting grid left the fourth tile alone on
-   a second row at 1024 (the orphan shape of P2-3), and two columns still fit a 390 viewport. */
-.stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-@include bp.lg-down {
-  .stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 .bannerText {
   flex: 1 1 0;
   min-width: 0;

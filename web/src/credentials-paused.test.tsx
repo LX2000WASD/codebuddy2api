@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, useResource } from "./api";
 import { fusionMutate } from "./fusion/client";
+import { credentialHealthLabel, needsAttention } from "./credentialHealth";
 import { Credentials } from "./pages/Credentials";
 
 // Regression tests for the fusion-layer UI increments on the credentials page.
@@ -49,8 +50,12 @@ const logsCalls = (get: { mock: { calls: unknown[][] } }) =>
 beforeEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
+  window.history.replaceState(null, "", "/dashboard/routing?section=credentials");
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  window.history.replaceState(null, "", "/");
+});
 
 describe("credential detail drawer request budget", () => {
   it("fetches /admin/logs once when opened and never again on a toggle", async () => {
@@ -102,7 +107,8 @@ describe("paused switch reads the authoritative row field", () => {
     expect((paused as HTMLInputElement).checked).toBe(true);
     expect((enabled as HTMLInputElement).checked).toBe(true);
     expect(screen.getByText("已暂停")).toBeTruthy();
-    expect(screen.getByText("已启用")).toBeTruthy();
+    expect(screen.queryByText("认证正常")).toBeNull();
+    expect(screen.queryByText("运行中")).toBeNull();
   });
 
   it("does not report a disabled-but-not-paused account as paused", () => {
@@ -113,7 +119,8 @@ describe("paused switch reads the authoritative row field", () => {
     expect(paused.checked).toBe(false);
     // Not paused — but also not running: a disabled account takes no traffic, and saying
     // "运行中" next to the 人工停用 switch was the contradiction this asserts against.
-    expect(screen.getByText("未参与选路")).toBeTruthy();
+    expect(screen.queryByText("运行中")).toBeNull();
+    expect(screen.queryByText("已暂停")).toBeNull();
     expect(screen.getByText("人工停用")).toBeTruthy();
   });
 
@@ -128,5 +135,181 @@ describe("paused switch reads the authoritative row field", () => {
     expect(vi.mocked(fusionMutate)).toHaveBeenCalledWith("PATCH", "/admin/credentials/one", {
       paused: true,
     });
+  });
+});
+
+describe("account recovery", () => {
+  it("uses the same fault precedence for contradictory inventory and diagnostic snapshots", () => {
+    const now = Date.now() / 1000;
+    for (const [extra, expected] of [
+      [
+        { enabled: false, paused: true, restricted: true, auto_disabled: true },
+        "被官方限制（停权）",
+      ],
+      [{ enabled: false, paused: true, health: "auto_disabled" }, "自动禁用"],
+      [{ enabled: false, paused: true }, "人工停用"],
+      [{ paused: true }, "已暂停"],
+      [{ fail_until: now + 60 }, "认证熔断"],
+      [{ cooldown: { fail_until: now + 60 } }, "认证熔断"],
+      [{ token_expired: true }, "登录已过期"],
+      [{ sync_error: "catalog offline", catalog_ready: true }, "同步异常"],
+      [{ cooldowns: [{ model: "m", until: now + 60 }] }, "模型冷却"],
+      [{ model_cooldowns: [{ model: "m", remaining_seconds: 30 }] }, "模型冷却"],
+      [{ catalog_ready: false }, "目录待确认"],
+      [{ health: undefined }, "状态待确认"],
+    ] as const) {
+      const account = { ...row, ...extra };
+      expect(credentialHealthLabel(account)).toBe(expected);
+      expect(needsAttention(account)).toBe(true);
+    }
+    const expired = {
+      ...row,
+      fail_until: now - 60,
+      cooldowns: [{ model: "m", until: now - 1, remaining_seconds: 5 }],
+    };
+    expect(needsAttention(expired)).toBe(false);
+    expect(credentialHealthLabel(expired)).toBe("认证正常");
+  });
+
+  it("loads attention links, restores all rows in priority order, and preserves unrelated parameters", () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/dashboard/routing?section=credentials&attention=1&foo=abc",
+    );
+    const rows = [
+      row,
+      { ...row, id: "paused", name: "paused.info", paused: true },
+      { ...row, id: "held", name: "held.info", enabled: false, restricted: true },
+      {
+        ...row,
+        id: "cooling",
+        name: "cooling.info",
+        cooldowns: [{ model: "m", remaining_seconds: 30 }],
+      },
+    ];
+    vi.mocked(useResource).mockReturnValue({
+      data: rows,
+      reload: vi.fn(),
+      loading: false,
+      refreshing: false,
+      error: null,
+    });
+    const post = vi.spyOn(api, "post");
+    render(<Credentials />);
+    expect(screen.queryByText("one.info")).toBeNull();
+    expect(screen.getByText("held.info")).toBeTruthy();
+    expect(screen.getByText("paused.info")).toBeTruthy();
+    expect(screen.getByText("cooling.info")).toBeTruthy();
+    expect(screen.queryByText("运行中")).toBeNull();
+    const attention = screen.getByRole("button", { name: /待处理\s*3/ });
+    expect(attention.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(attention);
+    expect(window.location.search).toBe("?section=credentials&foo=abc");
+    expect(screen.getByText("one.info")).toBeTruthy();
+    const ordered = screen.getAllByRole("row").slice(1);
+    expect(ordered[0].textContent).toContain("held.info");
+    expect(ordered.at(-1)?.textContent).toContain("one.info");
+    fireEvent.click(attention);
+    expect(new URLSearchParams(location.search).get("attention")).toBe("1");
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(window.location.search).toBe("?section=credentials&foo=abc");
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it("does not export accounts hidden by a filter when selecting all matches", () => {
+    vi.mocked(useResource).mockReturnValue({
+      data: [row, { ...row, id: "paused", name: "paused.info", paused: true }],
+      reload: vi.fn(),
+      loading: false,
+      refreshing: false,
+      error: null,
+    });
+    render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: /待处理/ }));
+    fireEvent.click(screen.getByLabelText("全选筛选结果"));
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    expect(screen.getByLabelText("选择 paused.info")).toHaveProperty("checked", true);
+    expect(screen.getByLabelText("选择 one.info")).toHaveProperty("checked", false);
+    expect(screen.getByRole("button", { name: "导出已选 (1)" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索凭证"), { target: { value: "one.info" } });
+    expect(screen.getByText("含 1 个不在当前筛选结果中的账号")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "导出已选 (1)" }));
+    expect(within(drawer()).getByText("含 1 个不在当前筛选结果中的账号")).toBeTruthy();
+  });
+
+  it("accepts a later server pause change even while account details stay open", async () => {
+    mockRow();
+    const get = vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
+    vi.mocked(fusionMutate).mockResolvedValueOnce({ id: "one", paused: true });
+    const view = render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: "详情" }));
+    const paused = within(drawer()).getByRole("switch", { name: "暂停账号 one.info" });
+    await act(async () => fireEvent.click(paused));
+    expect(paused).toHaveProperty("checked", true);
+    mockRow({ paused: false });
+    view.rerender(<Credentials />);
+    expect(paused).toHaveProperty("checked", false);
+    expect(logsCalls(get)).toBe(1);
+  });
+
+  it("keeps a failed pause write separate from enablement and reverts the optimistic row", async () => {
+    mockRow();
+    vi.mocked(fusionMutate).mockRejectedValueOnce(new Error("pause not saved"));
+    render(<Credentials />);
+    const paused = screen.getByRole("switch", { name: "暂停账号 one.info" });
+    fireEvent.click(paused);
+    expect(paused).toHaveProperty("checked", true);
+    expect(await screen.findByText("pause not saved")).toBeTruthy();
+    expect(paused).toHaveProperty("checked", false);
+    expect(screen.getByRole("switch", { name: "启用状态 one.info" })).toHaveProperty(
+      "checked",
+      true,
+    );
+    expect(screen.getByText("认证正常")).toBeTruthy();
+  });
+
+  it.each([
+    ["intl-cli", "国际 · CodeBuddy"],
+    ["intl-work", "国际 · WorkBuddy"],
+    ["cn-cli", "中国大陆 · CN"],
+  ])(
+    "opens sign-in on the expired account's site without starting OAuth (%s)",
+    async (profile, site) => {
+      mockRow({ token_expired: true, profile });
+      vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
+      const post = vi.spyOn(api, "post");
+      render(<Credentials />);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "查看与恢复" })));
+      fireEvent.click(screen.getByRole("button", { name: "重新登录" }));
+      const auth = within(screen.getByRole("dialog", { name: "重新登录" }));
+      expect(auth.getByRole("combobox", { name: "登录站点" }).textContent).toContain(site);
+      expect(auth.getByRole("button", { name: "发起 OAuth 授权" })).toBeTruthy();
+      expect(post).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refreshes a deletion conflict without silently unbinding new model references", async () => {
+    const reload = vi.fn();
+    vi.mocked(useResource).mockReturnValue({
+      data: [{ ...row, bindings: [] }],
+      reload,
+      loading: false,
+      refreshing: false,
+      error: null,
+    });
+    const remove = vi.spyOn(api, "delete").mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 409, data: { detail: { models: ["new-binding"] } } },
+    });
+    render(<Credentials />);
+    fireEvent.click(screen.getByRole("button", { name: "更多 one.info" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
+    fireEvent.click(screen.getByRole("button", { name: "确认删除凭证" }));
+    expect(await screen.findByText(/new-binding/)).toBeTruthy();
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledWith("/credentials/one.info");
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "解除绑定并删除凭证" })).toBeNull();
   });
 });

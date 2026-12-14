@@ -8,7 +8,7 @@
   flex-direction: column;
   min-width: 0;
   background: var(--surface);
-  border: var(--hairline) solid var(--border);
+  border: var(--hairline) solid var(--line);
   border-radius: var(--radius-card);
   overflow: hidden;
 }
@@ -26,8 +26,8 @@
   margin: 0;
   min-width: 0;
   color: var(--text);
-  font-size: var(--fs-15);
-  font-weight: var(--fw-medium);
+  font-size: var(--fs-16);
+  font-weight: var(--fw-strong);
   line-height: var(--lh-tight);
 }
 

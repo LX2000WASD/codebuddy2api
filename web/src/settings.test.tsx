@@ -236,6 +236,142 @@ describe("finding a setting", () => {
   });
 });
 
+describe("cross-group settings drafts", () => {
+  const retries = {
+    ...base,
+    key: "alert_retry_count",
+    label: "告警投递重试次数",
+    type: "integer",
+    value: 2,
+    min: 0,
+    max: 5,
+  };
+
+  it("reviews every edited group and can undo the risky change before saving", async () => {
+    page([maxConcurrent, retries]);
+    const patch = vi.spyOn(api, "patch").mockResolvedValue({ data: {} });
+    wrap();
+    fireEvent.change(screen.getByLabelText(maxConcurrent.label), { target: { value: "10" } });
+    fireEvent.click(screen.getByRole("tab", { name: /告警/ }));
+    fireEvent.change(screen.getByLabelText(retries.label), { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "查看修改" }));
+    expect(screen.getByLabelText(maxConcurrent.label)).toHaveProperty("value", "10");
+    expect(screen.getByLabelText(retries.label)).toHaveProperty("value", "4");
+    fireEvent.click(screen.getByRole("button", { name: /撤销对“推理并发上限/ }));
+    fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
+    await waitFor(() =>
+      expect(patch).toHaveBeenCalledWith("/settings", {
+        revision: 3,
+        values: { alert_retry_count: 4 },
+      }),
+    );
+  });
+
+  it("prevents a hidden invalid number from being saved with another group", () => {
+    page([maxConcurrent, retries]);
+    const patch = vi.spyOn(api, "patch");
+    wrap();
+    fireEvent.change(screen.getByLabelText(maxConcurrent.label), { target: { value: "1025" } });
+    fireEvent.click(screen.getByRole("tab", { name: /告警/ }));
+    fireEvent.change(screen.getByLabelText(retries.label), { target: { value: "3" } });
+    expect(screen.getByRole("button", { name: "保存更改" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByRole("button", { name: "查看修改" }));
+    expect(screen.getByLabelText(maxConcurrent.label).getAttribute("aria-invalid")).toBe("true");
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a stale draft visible but never sends it against a refreshed revision", async () => {
+    const reload = vi.fn();
+    vi.mocked(useResource).mockReturnValue({
+      data: { ...settings, items: [retries] },
+      error: null,
+      loading: false,
+      refreshing: false,
+      reload,
+    });
+    vi.spyOn(api, "patch").mockRejectedValue({ isAxiosError: true, response: { status: 409 } });
+    vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    wrap();
+    fireEvent.change(screen.getByLabelText(retries.label), { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
+    const warning = await screen.findByRole("alert");
+    expect(warning.textContent).toContain("设置已被其他操作更新");
+    expect(screen.getByRole("button", { name: "保存更改" })).toHaveProperty("disabled", true);
+    const refresh = screen.getAllByRole("button", { name: "重新读取" })[0]!;
+    fireEvent.click(refresh);
+    expect(screen.getByLabelText(retries.label)).toHaveProperty("value", "3");
+    expect(reload).not.toHaveBeenCalled();
+    fireEvent.click(refresh);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText(retries.label)).toHaveProperty("value", "2");
+  });
+
+  it("finds collapsed settings by environment variable and tracks their unsaved dependency", () => {
+    page([
+      { ...base, key: "alert_enabled", label: "告警总开关", type: "boolean", value: false },
+      { ...retries, env: "CODEBUDDY2API_ALERT_RETRY_COUNT" },
+    ]);
+    wrap();
+    fireEvent.click(screen.getByRole("button", { name: /告警投递 1/ }));
+    expect(screen.queryByLabelText(retries.label)).toBeNull();
+    const search = screen.getByLabelText("搜索配置项");
+    fireEvent.change(search, { target: { value: "CODEBUDDY2API_ALERT_RETRY_COUNT" } });
+    expect(screen.getByLabelText(retries.label)).toBeTruthy();
+    expect(screen.getByText(/“告警总开关”已关闭/)).toBeTruthy();
+    fireEvent.change(search, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("switch", { name: "告警总开关" }));
+    expect(screen.queryByText(/“告警总开关”已关闭/)).toBeNull();
+  });
+
+  it("keeps sensitive values hidden and excludes locked overrides from restart advice", () => {
+    page([
+      {
+        ...base,
+        key: "api_key",
+        type: "secret",
+        label: "推理密钥",
+        locked: true,
+        value: "hidden-key",
+        stored: "hidden-old-key",
+      },
+      {
+        ...base,
+        key: "port",
+        label: "端口",
+        source: "cli",
+        mode: "restart",
+        locked: true,
+        value: 8080,
+        stored: 8081,
+        env: "CONFIG_PORT",
+      },
+    ]);
+    const { container } = wrap();
+    expect(container.textContent).not.toContain("hidden-key");
+    expect(container.textContent).not.toContain("hidden-old-key");
+    expect(screen.getByText(/由启动命令行参数锁定/)).toBeTruthy();
+    expect(screen.queryByText(/已保存但尚未生效/)).toBeNull();
+  });
+
+  it("lists immediate and restart changes together without claiming both are live", () => {
+    page([
+      { ...base, key: "port", label: "监听端口", type: "integer", mode: "restart", value: 8080 },
+      retries,
+    ]);
+    wrap();
+    fireEvent.change(screen.getByLabelText("监听端口"), { target: { value: "8081" } });
+    fireEvent.click(screen.getByRole("tab", { name: /告警/ }));
+    fireEvent.change(screen.getByLabelText(retries.label), { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存更改" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toContain("这次将保存全部 2 项修改");
+    expect(dialog.textContent).toContain("8080 → 8081");
+    expect(dialog.textContent).toContain("2 → 3");
+    expect(dialog.textContent).toContain("重启后生效");
+    expect(dialog.textContent).not.toContain("立刻改变线上行为");
+  });
+});
+
 describe("restart semantics", () => {
   it("flags keys that were saved but are not live until the process restarts", () => {
     page([

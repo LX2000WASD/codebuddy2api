@@ -10,35 +10,36 @@ Change the username or password in **Settings → Admin account**. A normal sess
 
 ## Navigation
 
-Ten pages are grouped into five task areas under two sidebar headings. Pre-consolidation URLs (`/dashboard/logs`, `/dashboard/models`, …) redirect to the matching area and section instead of 404ing.
+Go directly to each page from the sidebar, or use `Ctrl/⌘+K` to find a page or action.
 
-| Group | Area | Sections |
-|-------|------|----------|
-| Run | Overview (`/dashboard`) | — |
-| Run | Requests (`/dashboard/requests`) | — |
-| Run | Usage (`/dashboard/usage`) | Trends, Credits |
-| Configure | Routing & accounts (`/dashboard/routing`) | Model routing, Credentials |
-| Configure | System (`/dashboard/system`) | Settings, Storage, Alerts, Diagnostics |
+| Group | Pages |
+|---|---|
+| Monitoring | Overview, Request logs, Trends, Credit expiry |
+| Gateway | Upstream accounts, Model routing, API keys, Media |
+| System | Alerts, Diagnostics, Storage, Settings, Updates |
 
-Areas holding several pages show them as in-page sections, and the breadcrumb names both. The command palette (Ctrl/⌘+K) jumps to any area or section.
-
-The sidebar is 248px wide from 1200px up and 216px from 900–1199px, and it can be folded into an icon rail. Below 900px it becomes a drawer: the "Open navigation" button at the left of the header opens it, and clicking the backdrop or pressing Escape closes it. Lists turn into card rows below 900px, each carrying every field and its actions, so nothing needs horizontal scrolling.
-
-Each section below describes one of these pages.
+Collapse the sidebar on desktop. Below 900px, use **Open navigation** in the header to reach the same pages; list actions stay with their card rows. Opening a protected link takes you back to the requested page after sign-in. Old bookmarks such as `/dashboard/models`, `/dashboard/credentials` and `/dashboard/logs` still work and preserve filters.
 
 ## Overview
 
 Select 1/7/30/90 days and automatic/hourly/daily granularity. Automatic uses hours for one day and days otherwise; ranges follow UTC calendar days. Missing hourly history is marked, never reconstructed from daily totals, and detail cleanup preserves hourly aggregates. Official balances may include usage from other clients.
 
-Hover or tap the trend for the period's requests, successes and failures; keyboard arrows and Home/End select points. Missing hourly spans stay empty.
+Check request volume, success rate, failures, latency and the trend first. Hover, tap or use the arrow keys and Home/End to select a point. Use the zoom buttons to adjust the chart; the mouse wheel scrolls the page.
+
+- **Failed requests:** follow the failure link to inspect requests from the exact reporting window. Clearing details or exceeding retention can leave fewer rows than the aggregate count. Cancellations are not failures.
+- **Account recovery:** open **Accounts needing attention** to distinguish pauses, authentication problems and upstream restrictions. Account status is a current snapshot, not historical. Local readiness does not guarantee model availability.
+- **Routing:** preview candidates and exclusions under **Model routing** before changing a rule. Preview does not send an inference request.
 
 ## Credentials
 
 Add accounts by browser login — Mainland China (CN), International WorkBuddy or International CodeBuddy — import `.info`/ZIP files, or paste up to 50 refresh tokens for one chosen endpoint; each token is exchanged serially and the returned account block keeps enterprise tenants intact.
 
-- **Runtime states:** distinguish manual disabling, credential-level authentication circuits and model-level 429 cooldowns. Disabling keeps files; deletion removes them and requires removing model bindings first. Exports preserve safe UTF-8 filenames (otherwise `credential.info`/`credentials.zip`) and contain plaintext credentials; do not share them.
+For an expired sign-in or a credential error, open **Review & recover → Sign in again**. The site is preselected. Use the same product, account and tenant to update the existing credential; a different identity adds an account instead.
+
+- **Runtime states:** start with **Needs attention**. Pausing takes an account out of routing; disabling keeps its file. A model cooldown applies only to the affected model. **Lift local suspension** neither removes upstream restrictions nor checks them. Use it only after confirming the restriction was lifted upstream.
+- **Export and deletion:** select accounts before exporting. Exports preserve safe UTF-8 filenames (otherwise `credential.info`/`credentials.zip`) and contain plaintext credentials; do not share them. Find Delete under **More** on each row. Review the filename and affected model bindings before confirming.
 - **Login drawer:** successful OAuth enrollment closes the drawer and refreshes the list. The official tab keeps `noopener` isolation and must be closed manually. Failures stay visible; closing the drawer stops polling.
-- **Maintenance actions:** each row offers token refresh, check-in and balance sync; batch check-in and sync stay separate. Sync updates balances, catalogs and usage without check-in, travel or trial claims. Busy maintenance returns 409; a client timeout does not cancel server work.
+- **Maintenance:** sync one account beside its balance. Token refresh and check-in are under **More**. Check-in and sync under **Bulk actions** apply to all eligible accounts regardless of selection or filters. Sync updates balances, catalogs and usage without check-in, travel or trial claims. Busy maintenance returns 409; a client timeout does not cancel server work.
 - **Official credits:** a dedicated detail-drawer tab shows remaining credits, composition and per-segment expiry by package. Categories (plan, activity rewards, welcome benefits, enterprise quota, other) are inferred from package names. Sync failures, snapshots older than a day, partial pages and expired segments are flagged. Card and list expiry is the soonest credit expiry; token validity appears under sync status.
 
 ### Automation
@@ -55,25 +56,35 @@ Reward claims and departures are durably reserved before sending. Stale or faile
 
 ## Models
 
+Search public or upstream IDs, then narrow by availability, region and capability. Column visibility applies to both the desktop table and mobile cards. Edit a rule to change its account or regional scope. Preview uses the unsaved draft. Check the target list before a bulk enable or disable; existing bindings, manual rates and weighted routes are preserved.
+
 Add independent mappings with public/upstream IDs and local enablement. Choose either specific accounts or a region with an optional product filter; switching modes clears the opposite binding. Unavailable candidates never cause out-of-scope fallback.
 
 - **Model details** shows descriptions, capability states, token limits, reasoning options and safe raw metadata by product; differences remain separate. Declarations are read-only and do not guarantee native or measured support. Route previews use the draft binding scope.
 - Media models share this catalog and routing rules; badges distinguish text-to-image, image editing and video models, with matching capability filters.
 - International catalogs are shared and deduplicated. Inherited entries show "Shared catalog source" with expandable safe originals; native declarations and shared references remain distinguishable.
-- The rate column shows `≈0.037x · 实测计费` for a model declared free that upstream charges, with the sample counts on hover, and `· 手填` for a manual rate. **Edit rule → 消费倍率** takes a manual rate per product and **一键探测倍率** sends one ≈8K-token request per product to tell real 0x from measured billing; **一键检测倍率** in the header does this for every model declared free. See [Measured rates and output limits](advanced.md#measured-rates-and-output-limits).
+- The rate column shows `≈0.037x · 实测计费` when a model advertised as free was billed, and `· 手填` for manual rates. Set rates by product under **Edit rule → 消费倍率**. Probing a single model or all models advertised as free requires confirmation. Each request sends roughly 8K input tokens and may cost credits. A billed result can trigger up to three paid reference requests for that product. Cancelling before confirmation sends no probes. See [Measured rates and output limits](advanced.md#measured-rates-and-output-limits).
 - The max output column overlays results from `scripts/probe_max_tokens.py`: red `32K ⚠ 钳制 12×` for silent clamping, green `48K ✓` / `64K ↑` when the claim holds or is exceeded, grey `≥40K` for a lower bound and `?` when nothing was measured.
 
 ## API keys
+
+Choose a protocol before copying the client address. OpenAI uses `/v1` on the current site; Anthropic uses the site root. If management and inference use different domains, substitute the actual inference address. Copying an address does not copy a key. Copy standard keys directly from their rows, or open **Edit** to rotate or delete them.
 
 The **Keys** page separates inference credentials from the management account. An external admin key shows only its configuration origin and never a prefix or secret. One database admin key is allowed; it is unrestricted and visible only at creation or rotation, with only its hash stored.
 
 Standard keys support names, enable/disable, expiry, IP/CIDR allowlists, RPM and model restrictions, rotation, reveal, copy and deletion. They remain visible in the UI and are stored in plaintext in `control.sqlite3` and configuration backups, so protect both. Keys authorize only `/v1/*`; standard keys cannot read account-pool billing or access another key's video tasks.
 
+New standard keys allow all models by default. After selecting specific models, unchecking the last one blocks all model access. To remove the restriction, choose **Allow all models** and save.
+
 The table shows each key's approximate last-24-hour request count from hourly audit buckets and its last use time. Audit degradation shows `—`; clearing all logs and statistics resets these counters. Deleted keys remain in old audit rows as `<id> (deleted)`, while pre-upgrade rows show `— (pre-upgrade)`.
 
 ## Logs
 
+The time filter from Overview displays in local time. Remove it to investigate outside the reporting window. `GET /admin/logs` accepts optional inclusive `since` and `until` boundaries in Unix seconds, including fractions. Either boundary can be omitted. Results are limited to retained records.
+
 Filter requests by key and inspect failed attempts. The key column shows the current name when available, `<id> (deleted)` after deletion, and `— (pre-upgrade)` for old records. Closing details or switching log type cancels pending detail loads. Clearing details keeps historical statistics.
+
+The URL restores the log type and filters, starting on page one. Check for client IPs, key IDs and search terms before sharing a link. On phones, sort once above the list rather than inside each card.
 
 Clearing **all logs and statistics** is irreversible. Enter the confirmation text shown in the dialog and re-enter the current management password. This does not delete credentials, API keys or gateway settings.
 
@@ -88,10 +99,12 @@ The **Media** page shows locally stored generation results: usage against the ca
 
 ## Settings
 
+Search across groups by setting or environment variable name, review pending changes and undo individual edits. High-risk changes require confirmation. If another administrator has saved a new revision, review the conflict before reloading to avoid losing edits.
+
 Edit unlocked options; hot changes apply immediately, while restart-marked settings require a manual restart. Change locked options in the startup configuration; see [configuration precedence](advanced.md#configuration-and-cli). The Dashboard banner lists runtime keys still taken from `.env`; stop the service, migrate them with `python3 converter.py config migrate`, or dismiss the banner once — after either action it never returns, even if `.env` gains more keys.
 
 - "Keep tool descriptions" is off by default and works across all three protocols, independently of prompt compaction; see [tool metadata retention](advanced.md#tool-metadata-retention).
-- "Model capability preflight" defaults to on. Disabling it affects new requests only, not metadata display, international image-run merging or existing security limits; see [model declarations](advanced.md#model-declarations-and-image-compatibility).
+- **Model routing → Global routing policy** controls unlisted-model blocking and capability preflight. Both default to on. On phones, expand **Tools & policy** to access these switches, catalog scans and rate probes. Switches apply immediately to all new requests. Disabling preflight does not affect metadata display, international image-run merging or existing security limits; see [model declarations](advanced.md#model-declarations-and-image-compatibility).
 - "Extra trusted management origins" (`admin_allowed_origins`) fixes sign-in behind HTTPS reverse proxies; see [Management Origin checks](advanced.md#management-origin--csrf-switch).
 - **Admin account** changes the username and password after verifying the current password, adopts the returned CSRF token, and can revoke every session including the current browser.
 
@@ -121,11 +134,11 @@ API: `GET /admin/update`, `POST /admin/update/check`, `POST /admin/update/instal
 
 ## Interface behavior
 
-The sidebar remembers its icon-only mode. Drawers lock background scrolling, close on backdrop clicks or Esc, and restore focus; saves, imports and deletions prevent accidental dismissal while pending. Details use labeled fields and status groups with folded raw diagnostics. Glass surfaces fall back to solid colors when transparency is reduced or blur is unsupported.
+The sidebar remembers its icon-only mode. Drawers lock background scrolling, close on backdrop clicks or Esc, and restore focus; saves, imports and deletions prevent accidental dismissal while pending. Raw diagnostics start collapsed.
 
 Action results appear as notices floating over the top of the page, or over an open drawer. Successes fade after a few seconds and results with unfinished accounts stay longer; hovering holds a notice, a click dismisses it, and refreshing the list or reloading the page clears them all. A finished job raises its notice only on the page that watched it run, so a reload does not repeat it. Progress banners for running jobs stay inline above the content.
 
-The appearance icon offers light, dark and system-following modes. Four palettes affect light mode only; dark mode stays fixed and the light preference is retained. Language is stored in the configuration store, so the CLI and every browser share it; other preferences stay browser-local. Drawers fade/slide in and out, retaining the scroll lock through exit; reduced-motion settings skip animation.
+Choose the language directly in the header. Changes made while signed in are saved to the configuration store for the CLI and other browsers. Appearance is local to the browser: choose light, dark or system mode and one of four palettes, available in both themes. Drawers keep the scroll lock until the exit transition finishes. Reduced motion skips the animation.
 
 ## Model mappings and statistics API
 

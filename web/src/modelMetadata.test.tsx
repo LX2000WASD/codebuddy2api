@@ -192,8 +192,7 @@ describe("model declarations", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "搜索模型" }), {
       target: { value: "Display" },
     });
-    // Context/output/effort columns start hidden (8 columns already scroll at 1280px);
-    // the visibility menu is the only way in, so the test drives the real control.
+    // The column menu applies to both the table and phone cards.
     expect(screen.queryByText("192K")).toBeNull();
     expect(screen.queryByText("32K–64K")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "列可见性" }));
@@ -225,6 +224,7 @@ describe("model table summaries", () => {
     });
     expect(rateOf(0)).toBe(0);
     expect(formatRate(0.114)).toBe("0.11x");
+    expect(formatRate(0.0037)).toBe("0.0037x");
     expect(rateOf("x0.5 credits")).toBeNull();
     expect(rateOf(-1)).toBeNull();
   });
@@ -262,6 +262,16 @@ describe("effort and search summaries", () => {
     expect(screen.getByText("固定档 · 默认 medium")).toBeTruthy();
     render(<EffortChips model={{ capabilities: { reasoning: "unsupported" } }} />);
     expect(screen.getByText("不支持思考")).toBeTruthy();
+  });
+
+  it("finds a fallback upstream and the general description in the same model", () => {
+    const text = modelSearchText({
+      ...model,
+      routes: [{ upstream_id: "Alt-ID", weight: 1, enabled: true, source: "manual" }],
+      metadata_by_profile: { "cn-work": [{ description: "Supports several languages" }] },
+    });
+    expect(text).toContain("alt-id");
+    expect(text).toContain("several languages");
   });
 
   it("searches across identifiers, names, descriptions and vendors", () => {

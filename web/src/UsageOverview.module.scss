@@ -1,221 +1,198 @@
 @use "./design/breakpoints.scss" as bp;
 
-/* Overview KPI cards and the usage trend chart.
- *
- * The grid itself is ui/Grid: its column count follows the width, so eight tiles can
- * never leave one card alone on a row (P2-3 was a 5-tile row pinned to 4 columns by
- * `:has()` and then re-cut by a media query at 1024).
- *
- * The card keeps a three-row shape — label, value, hint — and a decorative sparkline
- * row under it. The value is the reason the card exists, so it shrinks with the card
- * (container query units) and wraps instead of ellipsizing (P2-2 rendered "6,519.7…").
- */
-.kpiCard {
+.stats {
   display: grid;
-  grid-template-rows: auto auto auto;
-  gap: var(--space-2);
-  align-content: start;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   min-width: 0;
-  padding: var(--space-4) var(--space-5);
+  margin: 0;
+  padding-block: var(--space-4);
+  color: var(--text-muted);
   background: var(--surface);
   border: var(--hairline) solid var(--border);
   border-radius: var(--radius-card);
-  /* The value below is sized in cqi, so the card must be its own query container:
-     the number then follows the *card* width, which is what actually varies here. */
-  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
-.kpiHead {
-  display: flex;
+.stats > div {
+  position: relative;
+  min-width: 0;
+  padding-inline: var(--space-5);
+}
+
+.stats > div + div {
+  border-inline-start: var(--hairline) solid var(--line);
+}
+
+.stats dt {
+  font-size: var(--fs-13);
+  font-weight: var(--fw-medium);
+}
+
+.stats dd {
+  margin: 0;
+  font-size: var(--fs-12);
+  line-height: var(--lh-base);
+}
+
+.stats dd:first-of-type {
+  margin-block: var(--space-1);
+  color: var(--text);
+  font-size: var(--fs-28);
+  line-height: var(--lh-tight);
+  letter-spacing: -0.02em;
+  font-weight: var(--fw-strong);
+}
+
+.stats dd.failures {
+  color: var(--danger-fg);
+}
+
+.drill {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
+  gap: var(--space-1);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+  text-underline-offset: var(--space-1);
+}
+
+.drill svg {
+  flex: none;
+}
+
+/* The whole failure cell is a target, including the count, without a second tab stop. */
+.drill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.drill:hover,
+.drill:focus-visible {
+  text-decoration: underline;
+}
+
+.drill:active {
+  color: var(--accent-pressed);
+}
+
+@container (width < 700px) {
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-block: 0;
+  }
+
+  .stats > div {
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .stats > div:nth-child(odd) {
+    border-inline-start: 0;
+  }
+
+  .stats > div:nth-child(n + 3) {
+    border-block-start: var(--hairline) solid var(--line);
+  }
+
+  .stats dd:first-of-type {
+    font-size: var(--fs-20);
+  }
+}
+
+@container (width < 350px) {
+  .stats > div {
+    padding-inline: var(--space-2);
+  }
+}
+
+.trend {
+  display: flex;
+  flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
+  container: chart / inline-size;
+  font-variant-numeric: tabular-nums;
+}
+
+.metrics.metrics {
+  width: fit-content;
+  max-width: 100%;
+}
+
+.legend,
+.legend span,
+.chartActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: var(--space-1) var(--space-3);
+}
+
+.legend {
+  min-block-size: var(--space-5);
   color: var(--text-muted);
   font-size: var(--fs-12);
 }
 
-.kpiLabel {
-  min-width: 0;
+.legend span {
+  gap: var(--space-1);
   overflow-wrap: anywhere;
 }
 
-.kpiIcon {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  inline-size: var(--control-h-sm);
-  block-size: var(--control-h-sm);
-  color: var(--accent-text-strong);
-  background: var(--accent-subtle);
-  border-radius: var(--radius-block);
-}
-
-/* No `text-overflow`: a truncated number is a wrong number. clamp() drops the size in a
- * narrow card and the value wraps on the (rare) absurd one. */
-.kpiValue {
-  position: relative;
-  justify-self: start;
-  max-width: 100%;
-  color: var(--text);
-  font-size: clamp(var(--fs-20), 5.4cqi, var(--fs-28));
-  font-weight: var(--fw-strong);
-  line-height: var(--lh-tight);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-  cursor: default;
-}
-
-.kpiValue:focus-visible {
+.legend i {
+  inline-size: var(--space-3);
+  block-size: calc(3 * var(--hairline));
   border-radius: var(--radius-tag);
 }
 
-/* The exact value behind the shortened one, on hover or keyboard focus. */
-.kpiTip {
-  position: absolute;
-  inset-block-end: calc(100% + var(--space-2));
-  inset-inline-start: 0;
-  z-index: var(--z-sticky);
-  display: none;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-inline-size: var(--control-min-w);
-  padding: var(--space-2) var(--space-3);
-  color: var(--on-accent);
-  background: var(--accent);
-  border-radius: var(--radius-overlay);
-  box-shadow: var(--shadow-2);
-  font-size: var(--fs-11);
-  font-weight: var(--fw-medium);
-  letter-spacing: 0;
-  white-space: nowrap;
-  pointer-events: none;
-}
-
-.kpiTip b {
-  font-size: var(--fs-11);
-  font-weight: var(--fw-medium);
-  opacity: 0.75;
-}
-
-.kpiValue:hover .kpiTip,
-.kpiValue:focus-visible .kpiTip {
-  display: flex;
-}
-
-/* The hint wraps: a caption that is cut in the middle says less than a two-line one, and
- * it is not a value anyone has to read exactly. */
-.kpiHint {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-1);
-  min-width: 0;
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-  overflow-wrap: anywhere;
-}
-
-.kpiHintMuted {
-  color: var(--text-muted);
-}
-
-/* The sparkline is the fourth row; it adds no padding of its own. */
-.spark {
-  display: block;
-  inline-size: 100%;
-  block-size: var(--space-6);
-}
-
-/* ── Usage trend ─────────────────────────────────────────────────────────────
-   The chart geometry lives in UsageOverview.tsx (the viewBox follows the measured
-   width); this only positions the header, the tooltip and the disclosure table. */
-.chartHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.chartLegend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-3);
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-}
-
-.legendDot {
-  display: inline-block;
-  inline-size: var(--space-2);
-  block-size: var(--space-2);
-  margin-inline-end: var(--space-1);
-  border-radius: var(--radius-full);
-}
-
-.zoomHint {
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
+.grain {
+  margin-inline-start: auto;
 }
 
 .frame {
   position: relative;
   min-width: 0;
+  min-height: 202px;
+  display: grid;
+  align-items: center;
 }
 
-/* 210px keeps the plot the height it was designed at; the viewBox is the measured width
- * by 210, so nothing is stretched. */
 .svg {
   display: block;
   width: 100%;
-  block-size: 210px;
-  touch-action: pan-y;
+  block-size: 202px;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
   cursor: crosshair;
+  overflow: visible;
 }
 
 .svg text {
-  font-size: var(--fs-11);
-  fill: var(--text-subtle);
+  font-size: var(--fs-12);
+  fill: var(--text-muted);
 }
 
 .tooltip {
   position: absolute;
-  top: var(--space-2);
+  inset-block-start: var(--space-1);
   z-index: var(--z-raised);
-  width: min(210px, calc(100% - var(--space-4)));
+  width: min(216px, 100%);
   padding: var(--space-3);
   color: var(--text);
   background: var(--surface-raised);
-  border: var(--hairline) solid var(--line);
-  border-radius: var(--radius-overlay);
+  border: var(--hairline) solid var(--border);
+  border-radius: var(--radius-block);
   box-shadow: var(--shadow-2);
-  font-size: var(--fs-11);
+  font-size: var(--fs-12);
   pointer-events: none;
-  transform: translateX(-50%);
-}
-
-.tooltip[data-edge="left"] {
-  transform: none;
-}
-
-.tooltip[data-edge="right"] {
-  transform: translateX(-100%);
-}
-
-.tooltip strong {
-  display: block;
-  font-size: var(--fs-11);
+  overflow-wrap: anywhere;
 }
 
 .tooltip dl {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  display: grid;
+  gap: var(--space-1);
   margin: var(--space-2) 0 0;
 }
 
@@ -223,37 +200,85 @@
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-2);
 }
 
 .tooltip dt {
+  flex: none;
   color: var(--text-muted);
-  white-space: nowrap;
 }
 
 .tooltip dd {
   margin: 0;
   font-size: var(--fs-13);
   font-weight: var(--fw-strong);
-  font-variant-numeric: tabular-nums;
 }
 
-.data summary {
-  margin-block-end: var(--space-2);
-  color: var(--text-muted);
-  font-size: var(--fs-11);
+.warning {
+  margin: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-block);
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  font-size: var(--fs-12);
+}
+
+.pan {
+  inline-size: 100%;
+  block-size: var(--control-h-sm);
+  margin: 0;
+  accent-color: var(--accent);
   cursor: pointer;
 }
 
-/* The keyboard hint that explains the plot to a screen reader. */
+.chartActions {
+  justify-content: space-between;
+  gap: var(--space-1);
+}
+
+.chartActions > :last-child:not(:only-child) {
+  margin-inline-start: auto;
+}
+
+.pageSelect.pageSelect {
+  width: auto;
+}
+
+.dataDrawer {
+  --overlay-w: 760px;
+}
+
+.data {
+  --table-min-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
 .visuallyHidden {
   @include bp.visually-hidden;
 }
 
-/* One line of context under a chart or a grid; not a block with its own rhythm. */
-.note {
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-  overflow-wrap: anywhere;
+@container chart (width < 350px) {
+  .metrics.metrics {
+    display: flex;
+    width: 100%;
+    gap: 0;
+  }
+
+  .metrics.metrics[data-size] button {
+    flex: 1 0 auto;
+    align-items: center;
+    padding-inline: var(--space-1);
+  }
+
+  .legend {
+    gap: var(--space-1) var(--space-2);
+  }
+}
+
+@media (pointer: coarse) {
+  .metrics.metrics button,
+  .chartActions button,
+  .pan {
+    min-block-size: var(--control-h-touch);
+  }
 }

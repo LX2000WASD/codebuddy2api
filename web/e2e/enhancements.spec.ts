@@ -64,18 +64,17 @@ test("appearance persists, follows the system, and animates modal exit", async (
   await page.getByLabel("雾蓝").check();
   await expect(page.locator("html")).toHaveAttribute("data-palette", "blue");
   await page.getByLabel("深色", { exact: true }).check();
-  const dark = await page
-    .locator("body")
-    .evaluate((node) => getComputedStyle(node).backgroundColor);
-  await expect(page.getByLabel("青叶")).toBeDisabled();
-  // Viewport-sized: a full-page grab of the dark dashboard took seconds under parallel
-  // workers and pushed the test into its 30s timeout before the next assertion.
+  const accent = () =>
+    page.locator("html").evaluate((node) => getComputedStyle(node).getPropertyValue("--accent"));
+  const blue = await accent();
+  await page.getByLabel("青叶").check();
+  await expect.poll(accent).not.toBe(blue);
   await page.screenshot({ path: "test-results/appearance-dark.png" });
   await page.getByLabel("浅色", { exact: true }).check();
   await page.getByLabel("蔷薇").check();
   await page.getByLabel("深色", { exact: true }).check();
-  await expect(page.locator("body")).toHaveCSS("background-color", dark);
-  await page.getByLabel("跟随系统").check();
+  await expect(page.locator("html")).toHaveAttribute("data-palette", "rose");
+  await page.getByRole("radio", { name: "跟随系统" }).check();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
@@ -129,7 +128,7 @@ test("credential refresh, checkin, sync and batch buttons stay separate", async 
     "menu:签到 one.info",
     "同步余额 one.info",
     "batch:批量签到",
-    "同步全部余额",
+    "batch:同步全部余额",
   ]) {
     if (label.startsWith("menu:")) {
       await page.getByRole("button", { name: "更多 one.info" }).click();

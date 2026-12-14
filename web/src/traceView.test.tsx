@@ -228,16 +228,14 @@ describe("RequestTrace", () => {
       "5",
       "6",
     ]);
-    // The route prefix shares the meta line with the cumulative total, so the whole
-    // line is the unit of assertion here. Only the "upstream_attempt" stage carries the
-    // route; the HTTP stage that follows inherits the running total alone.
-    expect(rendered[0].textContent).toContain("cn-cli · hy3 · acct-a · 累计 0 ms");
+    expect(rendered[0].textContent).toContain("cn-cli · hy3 · acct-a");
+    expect(rendered[0].textContent).not.toContain("累计 0 ms");
     expect(rendered[1].textContent).toContain("累计 120 ms");
     expect(rendered[5].textContent).toContain("累计 500 ms");
     expect(rendered[1].textContent).toContain("120 ms");
     expect(rendered[5].textContent).toContain("380 ms");
     // Stages without a duration say so instead of rendering "0 ms".
-    expect(screen.getAllByText("无耗时")).toHaveLength(4);
+    expect(screen.getAllByText("未记录耗时")).toHaveLength(4);
   });
 
   it("does not paint an informational code as an error", () => {
@@ -283,7 +281,7 @@ describe("RequestTrace", () => {
     const widths = steps(container).map(
       (row) => (row.querySelector("[class*='traceBar'] span") as HTMLElement | null)?.style.width,
     );
-    expect(widths).toEqual(["0%", "18.75%", "0%", "0%", "0%", "59.375%"]);
+    expect(widths).toEqual([undefined, "18.75%", undefined, undefined, undefined, "59.375%"]);
   });
 
   it("shows the route of each dial and the retry counters", () => {
@@ -326,7 +324,41 @@ describe("RequestTrace", () => {
     render(
       <RequestTrace attempts={[{ stage: "attempts_truncated", dropped: 7 }]} requestMs={10} />,
     );
-    expect(screen.getByText("另有 7 段未记录（后端只保留最近 32 段）")).toBeTruthy();
+    expect(screen.getByText("另有 7 段未记录，链路不完整。")).toBeTruthy();
+  });
+
+  it("does not mistake stage timings for the request total or untimed events for zero", () => {
+    const { rerender } = render(<RequestTrace attempts={recovered} />);
+    expect(screen.getByText("6 段 · 已记录分段耗时 500 ms")).toBeTruthy();
+    expect(screen.queryByText(/请求总计/)).toBeNull();
+    rerender(<RequestTrace attempts={[{ stage: "upstream_attempt" }]} />);
+    expect(screen.getByText("共 1 段")).toBeTruthy();
+    expect(screen.queryByText(/0 ms/)).toBeNull();
+    rerender(<RequestTrace attempts={[{ stage: "upstream_http", duration_ms: 0 }]} />);
+    expect(screen.getByText("0 ms")).toBeTruthy();
+  });
+
+  it("shows failed tool details directly and makes additional fields available on demand", async () => {
+    const { container } = render(
+      <RequestTrace
+        attempts={[
+          {
+            stage: "server_tool",
+            outcome: "error",
+            model: "web-search",
+            upstream_msg: "quota exhausted",
+            attempt_id: "attempt-9",
+          },
+        ]}
+      />,
+    );
+    expect(steps(container)[0].getAttribute("data-trace-tone")).toBe("failed");
+    expect(screen.getByText("联网搜索")).toBeTruthy();
+    expect(screen.getByText("quota exhausted")).toBeTruthy();
+    fireEvent.click(screen.getByText("尝试 1"));
+    expect(await screen.findByText("attempt-9")).toBeTruthy();
+    fireEvent.click(screen.getByText("查看原始 attempts 数据"));
+    expect((await screen.findByText(/"attempt_id": "attempt-9"/)).tagName).toBe("PRE");
   });
 
   it("keeps an unknown stage visible under its raw name", () => {

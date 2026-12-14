@@ -11,6 +11,7 @@ import {
   Skeleton,
   Stack,
   Stat,
+  StatGrid,
   Table,
   Toolbar,
   nextSort,
@@ -205,7 +206,7 @@ export function Credits() {
         <Skeleton variant="card" label={t("fusion.credits.loading")} />
       ) : data ? (
         <>
-          <Grid min="sm" gap="3">
+          <StatGrid>
             <Stat
               label={t("fusion.credits.expiringCredits")}
               value={metric(data.summary.expiring_credits)}
@@ -214,6 +215,7 @@ export function Credits() {
             />
             <Stat
               label={t("fusion.credits.urgentAccounts")}
+              tone={data.summary.urgent_accounts ? "warn" : "neutral"}
               value={String(data.summary.urgent_accounts)}
               hint={t("fusion.credits.expiringWithin", { days: data.threshold_days })}
               icon="alert"
@@ -234,7 +236,7 @@ export function Credits() {
               hint={t("fusion.credits.burnEstimate", { days: data.burn_window_days })}
               icon="chart"
             />
-          </Grid>
+          </StatGrid>
 
           {dist && dist.total > 0 && (
             <Panel

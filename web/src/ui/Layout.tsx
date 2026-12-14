@@ -1,4 +1,5 @@
-import type { CSSProperties, ReactNode } from "react";
+import type { ComponentPropsWithoutRef, CSSProperties, ReactNode } from "react";
+import { Link, useInRouterContext } from "react-router";
 import { ToastRegion } from "./Toast";
 import s from "./Layout.module.scss";
 
@@ -6,6 +7,11 @@ import s from "./Layout.module.scss";
 export type SpaceGap = "1" | "2" | "3" | "4" | "5" | "6";
 
 const gap = (value: SpaceGap): CSSProperties => ({ gap: `var(--space-${value})` });
+
+/** Keep session state and the shared read cache when moving between console pages. */
+export function ConsoleLink({ href, ...props }: ComponentPropsWithoutRef<"a"> & { href: string }) {
+  return useInRouterContext() ? <Link to={href} {...props} /> : <a href={href} {...props} />;
+}
 
 export type PageProps = {
   title: ReactNode;

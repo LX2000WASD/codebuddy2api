@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router";
 import { api, errorMessage, useSession } from "./api";
-import { chooseAppearance, useAppearance } from "./appearance";
-import { chooseLanguage, languagePreference, useT } from "./i18n";
+import { chooseAppearance, setLanguage, useAppearance } from "./appearance";
+import { languagePreference, useT } from "./i18n";
 import { lockPage } from "./modal";
-import { navAreas, sectionTarget } from "./navigation";
+import { navGroups, pageTarget } from "./navigation";
 import { Icon, type IconName } from "./ui";
 import s from "./shell/shell.module.scss";
 
@@ -35,39 +35,48 @@ type Command = {
 
 const optionId = (id: string) => `command-option-${id}`;
 
-/**
- * A "jump + act" palette (Cmd+K). Jumping alone would be a slower sidebar, so the
- * action group carries the things that otherwise need a navigation first: language,
- * theme, sidebar, sign-out, copy-link.
- *
- * Rendered through a portal onto document.body: .pageEnter carries a transform for
- * the route transition, which would otherwise become the containing block of the
- * fixed-position backdrop and clip the overlay to the page area.
- */
+/** Each opening starts with a fresh query, selection and command status. */
 export function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return open ? createPortal(<PaletteDialog onClose={onClose} />, document.body) : null;
+}
+
+function PaletteDialog({ onClose }: { onClose: () => void }) {
   const t = useT();
   const navigate = useNavigate();
   const appearance = useAppearance();
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [status, setStatus] = useState<string | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const outside = useRef(false);
+
+  useLayoutEffect(() => {
+    const element = dialog.current!;
+    const opener = document.activeElement;
+    element.showModal();
+    const unlock = lockPage();
+    input.current?.focus({ preventScroll: true });
+    return () => {
+      element.close();
+      unlock();
+      if (opener instanceof HTMLElement && opener.isConnected)
+        opener.focus({ preventScroll: true });
+    };
+  }, []);
 
   const commands = useMemo<Command[]>(() => {
     const go: Command[] = [];
-    for (const area of navAreas) {
-      const areaLabel = t(area.labelKey);
-      for (const section of area.sections) {
-        const label = t(section.labelKey);
+    for (const group of navGroups) {
+      for (const page of group.pages) {
         go.push({
-          id: `go-${area.key}-${section.key}`,
+          id: `go-${page.section ?? page.path}`,
           group: "go",
-          // A single-section area and its only section share a name; do not print it twice.
-          label: area.sections.length > 1 ? label : areaLabel,
-          hint: area.sections.length > 1 ? areaLabel : undefined,
-          icon: area.icon,
-          keywords: `${area.key} ${section.key} ${areaLabel} ${label}`,
-          run: () => navigate(sectionTarget(area, section.key)),
+          label: t(page.label),
+          hint: t(group.label),
+          icon: page.icon,
+          keywords: `${page.path} ${page.legacy ?? ""} ${page.section === "credentials" ? t("nav.credentials") : ""}`,
+          run: () => navigate(pageTarget(page)),
         });
       }
     }
@@ -80,7 +89,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         hint: lang === "zh" ? t("command.current") : undefined,
         icon: "system",
         keywords: "language 语言 chinese 中文",
-        run: () => chooseLanguage("zh"),
+        run: () => setLanguage("zh"),
       },
       {
         id: "lang-en",
@@ -89,7 +98,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         hint: lang === "en" ? t("command.current") : undefined,
         icon: "system",
         keywords: "language 语言 english",
-        run: () => chooseLanguage("en"),
+        run: () => setLanguage("en"),
       },
       {
         id: "mode-system",
@@ -135,8 +144,12 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         run: () => {
           // Clipboard access is denied in insecure contexts and in jsdom; report the
           // failure instead of pretending the copy worked.
+          if (!navigator.clipboard) {
+            setStatus(t("command.copyFailed"));
+            return;
+          }
           void navigator.clipboard
-            ?.writeText(window.location.href)
+            .writeText(window.location.href)
             .then(() => setStatus(t("command.copied")))
             .catch(() => setStatus(t("command.copyFailed")));
         },
@@ -168,26 +181,6 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
   // A shorter result list must not keep a highlight past its end.
   const cursor = Math.min(active, Math.max(0, matched.length - 1));
 
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setStatus(null);
-    setActive(0);
-    // Focus after paint: the input does not exist until the portal is mounted.
-    const frame = window.requestAnimationFrame(() => input.current?.focus());
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
-
-  // A modal surface: while the palette is open, the page behind it must not scroll.
-  // The shared reference-counted lock is the same one a drawer uses, so opening a
-  // dialog from inside the palette keeps the page locked until both are gone.
-  useEffect(() => {
-    if (!open) return;
-    return lockPage();
-  }, [open]);
-
-  if (!open) return null;
-
   const runAt = (index: number) => {
     const command = matched[index];
     if (!command) return;
@@ -208,21 +201,46 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
     groups.find((group) => group.key === command.group)!.items.push({ command, index });
   });
 
-  return createPortal(
-    <div
+  return (
+    <dialog
+      ref={dialog}
       className={s.paletteBackdrop}
+      aria-label={t("command.title")}
+      aria-modal="true"
+      onKeyDown={(event) => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        } else if (event.key === "Tab") {
+          // The combobox owns focus; arrow keys move the active descendant.
+          event.preventDefault();
+          input.current?.focus({ preventScroll: true });
+        }
+      }}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
       onPointerDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        outside.current = event.button === 0 && event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const dismiss = outside.current && event.target === event.currentTarget;
+        outside.current = false;
+        if (dismiss) onClose();
       }}
     >
-      <div className={s.palette} role="dialog" aria-modal="true" aria-label={t("command.title")}>
+      <div className={s.palette}>
         <input
           ref={input}
           className={s.paletteInput}
           type="text"
           role="combobox"
-          aria-expanded="true"
-          aria-controls="command-list"
+          aria-label={t("command.placeholder")}
+          aria-expanded={matched.length > 0}
+          aria-controls={matched.length ? "command-list" : undefined}
           aria-activedescendant={matched.length ? optionId(matched[cursor].id) : undefined}
           aria-autocomplete="list"
           placeholder={t("command.placeholder")}
@@ -232,21 +250,19 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
             setActive(0);
           }}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
-              const step = event.key === "ArrowDown" ? 1 : -1;
               if (!matched.length) return;
-              setActive((cursor + step + matched.length) % matched.length);
-              return;
-            }
-            if (event.key === "Enter") {
+              const step = event.key === "ArrowDown" ? 1 : -1;
+              const next = (cursor + step + matched.length) % matched.length;
+              setActive(next);
+              document
+                .getElementById(optionId(matched[next].id))
+                ?.scrollIntoView?.({ block: "nearest" });
+            } else if (event.key === "Enter") {
               event.preventDefault();
               runAt(cursor);
-              return;
-            }
-            if (event.key === "Escape") {
-              event.preventDefault();
-              onClose();
             }
           }}
         />
@@ -294,7 +310,6 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           </ul>
         )}
       </div>
-    </div>,
-    document.body,
+    </dialog>
   );
 }

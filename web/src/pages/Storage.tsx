@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import {
   api,
   errorMessage,
@@ -19,7 +19,6 @@ import {
   Empty,
   ErrorNotice,
   Field,
-  Grid,
   Icon,
   Input,
   notify,
@@ -29,8 +28,9 @@ import {
   Skeleton,
   Split,
   Stack,
+  Stat,
+  StatGrid,
   Switch,
-  type IconName,
 } from "../ui";
 import s from "./system.module.scss";
 
@@ -45,36 +45,6 @@ function bytes(value: unknown): string {
   if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
-}
-
-/**
- * One database figure. The note wraps instead of being ellipsized: P2-5 was this line
- * truncated to `请求 1196 条 · 事…` at 390, and the retention window it carries is
- * the only place the page says how far back the numbers reach.
- */
-function Tile({
-  label,
-  icon,
-  value,
-  note,
-}: {
-  label: string;
-  icon: IconName;
-  value: string;
-  note: ReactNode;
-}) {
-  return (
-    <article className={s.tile}>
-      <div className={s.tileHead}>
-        <span>{label}</span>
-        <span className={s.tileGlyph}>
-          <Icon name={icon} size="sm" />
-        </span>
-      </div>
-      <strong className={s.tileValue}>{value}</strong>
-      <small className={s.tileNote}>{note}</small>
-    </article>
-  );
 }
 
 function ArchivePanel({ archives, reload }: { archives: unknown[]; reload: () => void }) {
@@ -504,36 +474,36 @@ export function Storage() {
       />
       {d && (
         <Stack gap="4">
-          <Grid min="md" gap="3">
-            <Tile
+          <StatGrid>
+            <Stat
               label={t("storage.dbFile")}
               icon="database"
               value={bytes(d.db_bytes)}
-              note={t("storage.counts", {
+              hint={t("storage.counts", {
                 requests: number(d.request_count) ?? "—",
                 events: number(d.event_count) ?? "—",
                 days: number(d.retention_days) ?? "—",
               })}
             />
-            <Tile
+            <Stat
               label={t("storage.walFile")}
               icon="logs"
               value={bytes(d.wal_bytes)}
-              note={`SHM ${bytes(d.shm_bytes)}`}
+              hint={`SHM ${bytes(d.shm_bytes)}`}
             />
-            <Tile
+            <Stat
               label={t("storage.logical")}
               icon="cache"
               value={bytes(d.logical_bytes)}
-              note={d.pending_cleanup === true ? t("storage.pendingCleanup") : stateLabel}
+              hint={d.pending_cleanup === true ? t("storage.pendingCleanup") : stateLabel}
             />
-            <Tile
+            <Stat
               label={t("storage.reclaimable")}
               icon="leaf"
               value={bytes(d.reclaimable_bytes)}
-              note={`${number(d.freelist_pages) ?? 0} / ${number(d.page_count) ?? 0} pages`}
+              hint={`${number(d.freelist_pages) ?? 0} / ${number(d.page_count) ?? 0} pages`}
             />
-          </Grid>
+          </StatGrid>
           <Split
             aside={
               <Panel title={t("storage.vacuum")} hint={t("storage.cleanup")}>

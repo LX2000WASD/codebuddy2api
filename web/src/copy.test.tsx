@@ -68,12 +68,7 @@ describe("concise user-facing copy", () => {
         <AppRoutes />
       </MemoryRouter>,
     );
-    const card = screen.getByRole("heading", { name: "登录管理控制台" }).parentElement!;
-    expect(Array.from(card.children, (node) => node.tagName.toLowerCase())).toEqual([
-      "svg",
-      "h2",
-      "form",
-    ]);
+    expect(screen.getByRole("heading", { name: "登录管理控制台", level: 1 })).toBeTruthy();
     expect(screen.getByLabelText("用户名", { exact: true })).toHaveProperty("name", "username");
     expect(screen.getByLabelText("用户名", { exact: true })).toHaveProperty(
       "autocomplete",
@@ -200,7 +195,13 @@ describe("concise user-facing copy", () => {
       profiles: [],
       health: {
         credentials: [
-          { name: "合成凭证", profile: "cn-cli", enabled: false, health: "ready", cooldowns: [{}] },
+          {
+            name: "合成凭证",
+            profile: "cn-cli",
+            enabled: false,
+            health: "ready",
+            cooldowns: [{ remaining_seconds: 90 }, { until: 1 }],
+          },
         ],
       },
       storage: { degraded: true },

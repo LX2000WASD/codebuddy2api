@@ -16,8 +16,12 @@ test("real management API: session, model alias, audit, clear, and file credenti
   await page.goto("/");
   await expect(page).toHaveURL(/\/dashboard\/login$/);
   await login(page);
+  await page.getByText("官方账号余额", { exact: true }).click();
   await expect(page.getByText("125", { exact: true })).toBeVisible();
-  await page.getByRole("link", { name: "模型路由" }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "模型路由" })
+    .click();
   await page
     .getByRole("row", { name: /fixture-model/ })
     .getByRole("button", { name: "编辑规则" })
@@ -58,7 +62,10 @@ test("real management API: session, model alias, audit, clear, and file credenti
   expect((await mapped.json()).model).toBe("mapped-fixture");
   const credentials = (await (await page.request.get("/admin/credentials")).json()).credentials;
   expect(credentials[0].bindings).toContain("mapped-fixture");
-  await page.getByRole("link", { name: "日志审计" }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "请求日志" })
+    .click();
   await expect(page.getByText("garden-fixture", { exact: true }).first()).toBeVisible();
   await page.screenshot({ path: "test-results/backend-real-audit.png", fullPage: true });
   const summaryBefore = await (await page.request.get("/admin/dashboard?days=1")).json();
@@ -74,6 +81,7 @@ test("real management API: session, model alias, audit, clear, and file credenti
   expect((await (await page.request.get("/admin/credentials")).json()).credentials).toHaveLength(1);
   await page.goto("/dashboard");
   await expect(page.getByRole("heading", { name: "运行概览" })).toBeVisible();
+  await page.getByText("官方账号余额", { exact: true }).click();
   await expect(page.getByText("125", { exact: true })).toBeVisible();
   await page.screenshot({ path: "test-results/backend-real-dashboard.png", fullPage: true });
   await page.goto("/dashboard/credentials");
@@ -83,6 +91,29 @@ test("real management API: session, model alias, audit, clear, and file credenti
   expect((await page.request.get("/v1/missing")).status()).toBe(404);
   expect((await page.request.get("/admin/missing")).status()).toBe(404);
   expect(errors).toEqual([]);
+});
+
+test("real management API: standard key activation round-trips with its limits intact", async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto("/dashboard/keys");
+  await page.getByRole("button", { name: "新建密钥" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("名称", { exact: true }).fill("activation-check");
+  await dialog.getByLabel("RPM", { exact: true }).fill("30");
+  await dialog.getByRole("button", { name: "创建", exact: true }).click();
+  await dialog.getByRole("button", { name: "关闭", exact: true }).click();
+  const row = page.getByRole("row", { name: /activation-check/ });
+  await expect(row.getByText("启用", { exact: true })).toBeVisible();
+  await row.getByRole("button", { name: "编辑" }).click();
+  await dialog.getByRole("checkbox", { name: "启用", exact: true }).uncheck();
+  await dialog.getByRole("button", { name: "保存更改" }).click();
+  await expect(row.getByText("停用", { exact: true })).toBeVisible();
+  await page.reload();
+  await row.getByRole("button", { name: "编辑" }).click();
+  await expect(dialog.getByRole("checkbox", { name: "启用", exact: true })).not.toBeChecked();
+  await expect(dialog.getByLabel("RPM", { exact: true })).toHaveValue("30");
 });
 
 test("manual trial uses the real admin API and persists success and failed-attempt backoff", async ({

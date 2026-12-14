@@ -1,7 +1,13 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { Appearance, chooseAppearance, parseAppearance, useAppearance } from "./appearance";
+import {
+  Appearance,
+  chooseAppearance,
+  initializeAppearance,
+  parseAppearance,
+  useAppearance,
+} from "./appearance";
 import { Drawer, DrawerPresence } from "./components";
 import { Trend } from "./Trend";
 import { Credentials } from "./pages/Credentials";
@@ -52,33 +58,39 @@ afterEach(() => {
 });
 
 describe("appearance and presence", () => {
-  it("follows live system changes, keeps dark separate, and restores the light palette", () => {
+  it("honors palette changes in both modes and follows the system until explicitly overridden", ({
+    onTestFinished,
+  }) => {
     const change = media();
+    onTestFinished(initializeAppearance());
     render(<Appearance />);
     fireEvent.click(screen.getByRole("button", { name: "外观设置" }));
     fireEvent.click(screen.getByLabelText("雾蓝"));
     expect(document.documentElement.dataset.palette).toBe("blue");
     act(() => change("(prefers-color-scheme: dark)", true));
     expect(document.documentElement.dataset.theme).toBe("dark");
-    expect(screen.getByRole("group", { name: "浅色配色" })).toHaveProperty("disabled", true);
+    fireEvent.click(screen.getByLabelText("蔷薇"));
+    expect(document.documentElement.dataset.palette).toBe("rose");
     fireEvent.click(screen.getByLabelText("浅色"));
     expect(document.documentElement.dataset.theme).toBe("light");
-    expect(document.documentElement.dataset.palette).toBe("blue");
+    expect(document.documentElement.dataset.palette).toBe("rose");
     expect(JSON.parse(localStorage.getItem("codebuddy.appearance")!)).toEqual({
       mode: "light",
-      palette: "blue",
+      palette: "rose",
     });
     act(() => change("(prefers-color-scheme: dark)", false));
     act(() => change("(prefers-color-scheme: dark)", true));
     expect(document.documentElement.dataset.theme).toBe("light");
   });
-  it("handles broken or unavailable storage without losing the in-session choice", () => {
+  it("handles broken or unavailable storage without losing the in-session choice", ({
+    onTestFinished,
+  }) => {
     media();
-    expect(parseAppearance("broken")).toEqual({ mode: "system", palette: "green" });
-    expect(parseAppearance('{"mode":"invalid","palette":"invalid"}')).toEqual({
-      mode: "system",
-      palette: "green",
-    });
+    onTestFinished(initializeAppearance());
+    expect(parseAppearance("broken")).toEqual(parseAppearance(null));
+    expect(parseAppearance('{"mode":"invalid","palette":"invalid"}')).toEqual(
+      parseAppearance(null),
+    );
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("blocked");
     });
@@ -189,7 +201,8 @@ describe("scoped credential buttons", () => {
         label.startsWith("清除冷却 ")
       )
         openRowMenu("one.info");
-      if (label === "批量签到") fireEvent.click(screen.getByRole("button", { name: "批量操作" }));
+      if (label === "批量签到" || label === "同步全部余额")
+        fireEvent.click(screen.getByRole("button", { name: "批量操作" }));
       await act(async () => fireEvent.click(screen.getByRole("button", { name: label })));
       expect(post).toHaveBeenLastCalledWith(
         path,
@@ -241,7 +254,7 @@ describe("scoped credential buttons", () => {
     expect(screen.getByText(/写入失败/)).toBeTruthy();
   });
 
-  it("shows the restricted label and one-click release action", async () => {
+  it("explains the local effect before releasing a restricted account", async () => {
     vi.mocked(useResource).mockReturnValue({
       data: [
         {
@@ -265,8 +278,12 @@ describe("scoped credential buttons", () => {
     render(<Credentials />);
     expect(screen.getByText(/被官方限制/)).toBeTruthy();
     openRowMenu("one.info");
-    const button = screen.getByRole("button", { name: "解除官方限制 one.info" });
-    await act(async () => fireEvent.click(button));
+    fireEvent.click(screen.getByRole("button", { name: "解除本地停权 one.info" }));
+    expect(screen.getByText(/不会探测上游/)).toBeTruthy();
+    expect(patch).not.toHaveBeenCalled();
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "确认解除本地停权" })),
+    );
     expect(patch).toHaveBeenCalledWith("/credentials/one", { enabled: true });
   });
 });

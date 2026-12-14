@@ -162,13 +162,14 @@ const labels: Record<string, string> = {
   sql_deadline_ms: "SQL 执行上限",
   dropped: "省略条数",
 };
-const profiles: Record<string, string> = {
-  "cn-cli": "大陆 · CodeBuddy",
-  "cn-work": "大陆 · WorkBuddy",
-  "intl-cli": "国际 · CodeBuddy",
-  "intl-work": "国际 · WorkBuddy",
-  cn: "中国大陆",
-  intl: "国际",
+export const profiles = ["cn-cli", "cn-work", "intl-cli", "intl-work"];
+const profileKeys: Record<string, MessageKey> = {
+  "cn-cli": "models.product.cnCli",
+  "cn-work": "models.product.cnWork",
+  "intl-cli": "models.product.intlCli",
+  "intl-work": "models.product.intlWork",
+  cn: "models.region.cn",
+  intl: "models.region.intl",
 };
 const statuses: Record<string, string> = {
   ready: "就绪",
@@ -251,7 +252,8 @@ const times = new Set([
 const ownLabel = <V extends string>(map: Record<string, V>, key: string): V | undefined =>
   Object.hasOwn(map, key) ? map[key] : undefined;
 export function profileLabel(value: string) {
-  return ownLabel(profiles, value) ?? value;
+  const key = ownLabel(profileKeys, value);
+  return key ? translate(key) : value;
 }
 const eventKinds: Record<string, MessageKey> = {
   runtime: "logs.kind.runtime",
@@ -443,7 +445,7 @@ export function DataValue({
       );
     }
     const label = ["profile", "site", "region"].includes(name)
-      ? ownLabel(profiles, value)
+      ? profileLabel(value) || undefined
       : ["health", "status", "outcome", "kind", "budget_scope", "fault_counter_scope"].includes(
             name,
           )

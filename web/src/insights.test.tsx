@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { AppRoutes } from "./App";
@@ -19,6 +19,7 @@ import {
   healthKey,
   healthTone,
   sparklineKeys,
+  useModelSparklines,
   type ModelHealth,
 } from "./insights";
 import { Dashboard } from "./pages/Dashboard";
@@ -232,6 +233,12 @@ describe("model health", () => {
     // A model with no traffic has no series worth fetching.
     expect(sparklineKeys(rows, byModel)).not.toContain("c");
     expect(sparklineKeys([], byModel)).toEqual([]);
+  });
+
+  it("loads the requested daily series through the same endpoint as Trends", async () => {
+    const { result } = renderHook(() => useModelSparklines(["deepseek-chat"], { days: 7 }));
+    await waitFor(() => expect(result.current.get("deepseek-chat")?.loading).toBe(false));
+    expect(result.current.get("deepseek-chat")?.rows).toHaveLength(7);
   });
 
   it("caps the sparkline budget so a large catalog cannot fan out", () => {

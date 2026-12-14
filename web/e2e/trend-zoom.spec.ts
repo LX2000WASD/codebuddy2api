@@ -45,14 +45,17 @@ test("trend zoom swaps to hourly granularity without crashing", async ({ page })
     return route.fulfill({ json: {} });
   });
   await page.goto("/dashboard");
+  await page.setViewportSize({ width: 1280, height: 720 });
   const chart = page.getByRole("img", { name: "按日用量趋势" });
   await expect(chart).toBeVisible();
   const box = (await chart.boundingBox())!;
   await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
-  for (let i = 0; i < 12; i++) {
-    await page.mouse.wheel(0, -240);
-    await page.waitForTimeout(80);
-  }
+  await page.mouse.wheel(0, 120);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+  await expect(chart).toBeVisible();
+  const zoomIn = page.getByRole("button", { name: "放大", exact: true });
+  await zoomIn.click();
+  await zoomIn.click();
   // hourly granularity takes over in the narrow window
   await expect(page.getByRole("img", { name: "按小时用量趋势" })).toBeVisible();
   // hover past where the daily series would have ended
@@ -60,8 +63,9 @@ test("trend zoom swaps to hourly granularity without crashing", async ({ page })
     await page.mouse.move(box.x + box.width * f, box.y + box.height * 0.5);
     await page.waitForTimeout(80);
   }
-  await page.mouse.wheel(0, 240);
-  await page.mouse.wheel(0, 240);
-  await page.waitForTimeout(300);
+  const zoomOut = page.getByRole("button", { name: "缩小", exact: true });
+  await zoomOut.click();
+  await zoomOut.click();
+  await expect(chart).toBeVisible();
   expect(pageErrors).toEqual([]);
 });

@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { list, metric, number, object, text, type RecordValue } from "../api";
 import { LineChart, StackedBars, type ChartBucket } from "../charts";
-import { useFusionResource } from "../fusion/client";
-import { FUSION_DEVELOPMENT } from "../fusion/client";
+import { FUSION_DEVELOPMENT, useFusionResource } from "../fusion/client";
 import type { StatsSeriesResponse } from "../fusion/types";
 import { t, useT } from "../i18n";
 import {
@@ -15,6 +14,7 @@ import {
   Page,
   Panel,
   Skeleton,
+  Stat,
   Table,
   type IconName,
   type TableColumn,
@@ -27,10 +27,9 @@ type MetricMode = "requests" | "latency" | "rate";
 function normalizeSeries(value: unknown): StatsSeriesResponse {
   const data = object(value, t("fusion.trends.seriesContext"));
   if (!Array.isArray(data.series)) throw new Error(t("fusion.trends.seriesMissing"));
-  const series = list(data.series, t("fusion.trends.seriesContext")).map((row) => {
-    if (number(row.bucket) === null) throw new Error(t("fusion.trends.bucketMissing"));
-    return row;
-  });
+  const series = list(data.series, t("fusion.trends.seriesContext"));
+  if (series.some((row) => number(row.bucket) === null))
+    throw new Error(t("fusion.trends.bucketMissing"));
   return { ...(data as StatsSeriesResponse), series: series as StatsSeriesResponse["series"] };
 }
 
@@ -112,7 +111,7 @@ export function Trends() {
   const [days, setDays] = useState("7");
   const [granularity, setGranularity] = useState("auto");
   const [dimension, setDimension] = useState<Dimension>("global");
-  const [key, setKey] = useState("");
+  const [requestedKey, setKey] = useState("");
   const [metricMode, setMetricMode] = useState<MetricMode>("requests");
 
   const dimParams = new URLSearchParams({ dimension, days });
@@ -121,13 +120,10 @@ export function Trends() {
     dimParams,
     normalizeDimensions,
   );
-  // Auto-select the first key of a fresh dimension list so the series request is
-  // always well-formed (dimension ≠ global requires a key per the contract).
-  useEffect(() => {
-    const items = dimensions.data?.items ?? [];
-    if (!items.length || dimension === "global") return;
-    if (!key || !items.some((item) => item.key === key)) setKey(items[0]!.key);
-  }, [dimensions.data, dimension, key]);
+  // Never send an object from the previous window while its replacements load.
+  const items = dimension === "global" ? undefined : dimensions.data?.items;
+  const selection = items?.find((item) => item.key === requestedKey) ?? items?.[0];
+  const key = selection?.key ?? "";
 
   const seriesParams = new URLSearchParams({ days, granularity, dimension });
   if (dimension !== "global" && key) seriesParams.set("key", key);
@@ -144,21 +140,17 @@ export function Trends() {
   const skipped = dimensions.data?.skipped ?? 0;
   const successRate =
     summary && summary.requests ? (summary.success / summary.requests) * 100 : null;
-  const selection = dimensions.data?.items.find((item) => item.key === key);
   const objectLabel =
     dimension === "credential"
       ? t("fusion.trends.dim.credential")
       : dimension === "profile"
         ? t("fusion.trends.dim.profile")
         : t("fusion.trends.dim.model");
-  // Five stats, keyed by position: the label is the identity the reader needs, and two
-  // localized labels may collide on a long translation.
   const stats: Array<{
     label: string;
     value: string;
     icon: IconName;
     hint?: string;
-    title?: string;
   }> = summary
     ? [
         {
@@ -198,8 +190,6 @@ export function Trends() {
         },
       ]
     : [];
-  // The bucket id is optional in the contract, so the table is keyed by position.
-  const bucketRows: RecordValue[] = rows.map((row, index) => ({ ...row, key: String(index) }));
   return (
     <Page
       title={t("nav.trends")}
@@ -327,16 +317,7 @@ export function Trends() {
       {stats.length > 0 && (
         <div className={s.stats}>
           {stats.map((stat) => (
-            <section className={s.stat} key={stat.label}>
-              <div className={s.statHead}>
-                <span className={s.statLabel}>{stat.label}</span>
-                <span className={s.statIcon} aria-hidden="true">
-                  <Icon name={stat.icon} size="sm" />
-                </span>
-              </div>
-              <strong className={s.statValue}>{stat.value}</strong>
-              {stat.hint ? <small className={s.statHint}>{stat.hint}</small> : null}
-            </section>
+            <Stat key={stat.label} {...stat} />
           ))}
         </div>
       )}
@@ -350,7 +331,7 @@ export function Trends() {
                   actualGrain === "hour"
                     ? t("fusion.trends.grain.hour")
                     : t("fusion.trends.grain.day"),
-                selection: selection?.label ?? key ?? t("fusion.trends.dim.global"),
+                selection: selection?.label || key || t("fusion.trends.dim.global"),
               })
             : t("fusion.trends.awaitingData")
         }
@@ -391,13 +372,10 @@ export function Trends() {
             {t("fusion.trends.bucketsUnavailableHint")}
           </Empty>
         ) : rows.length ? (
-          // Six columns is more than a phone can show side by side, so the shared table
-          // takes over: sticky header, card rows below 900px, no clipped P50/P95 column
-          // (P1-2 on this page).
           <Table
             columns={bucketColumns()}
-            rows={bucketRows}
-            rowKey={(row) => String(row.key)}
+            rows={rows}
+            rowKey={(row) => String(row.bucket)}
             label={t("fusion.trends.buckets")}
             scroll
           />

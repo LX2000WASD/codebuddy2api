@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation } from "react-router";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, useResource, useSession } from "./api";
 import { AppRoutes } from "./App";
@@ -73,6 +73,61 @@ describe("management account settings", () => {
     expect(screen.getByText(/其他已登录会话已退出/)).toBeTruthy();
   });
 
+  it("switches the account tab without losing other query parameters, the hash or keyboard focus", async () => {
+    function Location() {
+      const { search, hash } = useLocation();
+      return (
+        <output>
+          {search}
+          {hash}
+        </output>
+      );
+    }
+    vi.mocked(useResource).mockReturnValue({
+      data: {
+        revision: 1,
+        items: [
+          {
+            key: "port",
+            label: "端口",
+            type: "integer",
+            mode: "restart",
+            source: "default",
+            locked: false,
+            value: 8787,
+            stored: null,
+          },
+        ],
+        audit: {},
+        session: {},
+      },
+      error: null,
+      loading: false,
+      refreshing: false,
+      reload: vi.fn(),
+    });
+    render(
+      <MemoryRouter initialEntries={["/dashboard/system?section=settings&tab=account#admin"]}>
+        <Settings />
+        <Location />
+      </MemoryRouter>,
+    );
+    const accountTab = screen.getByRole("tab", { name: "管理账户" });
+    const access = screen.getByRole("tab", { name: "服务与接入" });
+    const username = await screen.findByLabelText("用户名");
+    fireEvent.change(username, { target: { value: "temporary" } });
+    accountTab.focus();
+    fireEvent.keyDown(accountTab, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(access);
+    expect(screen.getByLabelText("用户名")).toHaveProperty("value", "temporary");
+    fireEvent.click(access);
+    expect(screen.getByText("?section=settings#admin")).toBeTruthy();
+    expect(screen.getByLabelText("端口")).toBeTruthy();
+    fireEvent.click(accountTab);
+    expect(screen.getByText("?section=settings&tab=account#admin")).toBeTruthy();
+    expect(await screen.findByLabelText("用户名")).toHaveProperty("value", "admin");
+  });
+
   it("rejects mismatched new passwords without calling the API", async () => {
     const put = vi.spyOn(api, "put");
     renderAccount();
@@ -88,6 +143,40 @@ describe("management account settings", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存账户更改" }));
     expect(await screen.findByText("两次输入的新密码不一致")).toBeTruthy();
     expect(put).not.toHaveBeenCalled();
+  });
+
+  it("keeps password errors actionable and clears them after a valid password-only save", async () => {
+    const put = vi.spyOn(api, "put").mockResolvedValue({
+      data: { username: "admin", bootstrap: false, csrf_token: "changed-csrf" },
+    });
+    renderAccount();
+    const current = await screen.findByLabelText("当前管理密码");
+    const next = screen.getByLabelText("新密码", { exact: true });
+    const repeat = screen.getByLabelText("再次输入新密码");
+    const save = screen.getByRole("button", { name: "保存账户更改" });
+    fireEvent.change(current, { target: { value: "old-password" } });
+    fireEvent.change(next, { target: { value: "new-password" } });
+    fireEvent.click(save);
+    expect(document.activeElement).toBe(repeat);
+    expect(put).not.toHaveBeenCalled();
+    fireEvent.change(repeat, { target: { value: "new-password" } });
+    expect(screen.queryByText("两次输入的新密码不一致")).toBeNull();
+    fireEvent.click(save);
+    await waitFor(() => expect(useSession.getState().csrf).toBe("changed-csrf"));
+    expect(put).toHaveBeenCalledWith("/account", {
+      current_password: "old-password",
+      new_password: "new-password",
+    });
+    for (const field of [current, next, repeat]) expect(field).toHaveProperty("value", "");
+  });
+
+  it("leaves all sessions intact when revocation is cancelled", async () => {
+    vi.spyOn(window, "confirm").mockReturnValue(false);
+    const remove = vi.spyOn(api, "delete");
+    renderAccount();
+    fireEvent.click(await screen.findByRole("button", { name: "退出所有会话" }));
+    expect(remove).not.toHaveBeenCalled();
+    expect(useSession.getState().csrf).toBe("old-csrf");
   });
 
   it("revokes every session after confirmation and returns to anonymous", async () => {

@@ -1,33 +1,59 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { NavLink, Navigate, Outlet, Route, Routes, useLocation } from "react-router";
-import { api, establishSession, errorMessage, list, object, useSession } from "./api";
-import { Button, ErrorNotice, Field, Icon, IconButton } from "./ui";
+import {
+  Component,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
+import { Link, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router";
+import { api, establishSession, errorMessage, list, object, useResource, useSession } from "./api";
+import { Button, ErrorNotice, Field, Icon, IconButton, Skeleton } from "./ui";
 import { CommandPalette, SIDEBAR_TOGGLE_EVENT, signOut } from "./commandPalette";
 import { useCreditsAlert } from "./insights";
-import { areaForPath, navAreas, sectionFor, sectionTarget } from "./navigation";
-import { TaskArea } from "./taskArea";
-import { Keys } from "./pages/Keys";
-import { Media } from "./pages/Media";
-import { Updates } from "./pages/Updates";
-import { Appearance, LanguageToggle } from "./appearance";
+import { destinationFor, legacyTarget, type Destination } from "./navigation";
+import { Appearance, LanguageToggle, initializeAppearance } from "./appearance";
 import { HeaderBar } from "./shell/HeaderBar";
 import { NavigationDrawer } from "./shell/NavigationDrawer";
-import { SidebarNav } from "./shell/SidebarNav";
+import { Brand, SidebarNav } from "./shell/SidebarNav";
 import { useNarrowViewport } from "./shell/useNarrowViewport";
 import sh from "./shell/shell.module.scss";
 import s from "./app.module.scss";
 import { LanguageProvider, chooseLanguage, serverPreference, useT } from "./i18n";
 
-/** The five task areas are the navigation; the ten former pages are sections inside them. */
-const legacyRoutes = navAreas.flatMap((area) =>
-  area.legacy.map(({ segment, section }) => ({ segment, target: sectionTarget(area, section) })),
-);
+// A failed chunk load after a deployment should not take down the navigation.
+class PageBoundary extends Component<{ children: ReactNode; message: string; retry: string }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? (
+      <ErrorNotice
+        message={this.props.message}
+        retry={{ label: this.props.retry, onClick: () => window.location.reload() }}
+      />
+    ) : (
+      this.props.children
+    );
+  }
+}
 
-const noop = () => undefined;
+function updateReady(value: unknown) {
+  return object(value).update_available === true;
+}
 
-function Shell() {
+function Shell({ page }: { page: Destination }) {
   const t = useT();
-  const location = useLocation();
+  const title = t(page.label);
+  const Content = page.component;
+  useEffect(() => {
+    document.title = `${title} · CodeBuddy2API`;
+  }, [title]);
+  useEffect(() => {
+    if (window.scrollY) window.scrollTo(0, 0);
+  }, [page]);
   const bootstrap = useSession((state) => state.bootstrap);
   const [bootstrapDismissed, setBootstrapDismissed] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -38,14 +64,7 @@ function Shell() {
   // narrow viewport cannot end up with a full-width nav block above the data.
   const narrow = useNarrowViewport();
   const [navOpen, setNavOpen] = useState(false);
-  const [updateAvailable, setUpdateAvailable] = useState(false);
-  useEffect(() => {
-    // Cached server-side; the gateway checks releases in the background.
-    void api
-      .get<unknown>("/update")
-      .then((response) => setUpdateAvailable(object(response.data).update_available === true))
-      .catch(() => undefined);
-  }, []);
+  const update = useResource("/update", updateReady);
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem("codebuddy.sidebar.collapsed") === "true";
@@ -91,26 +110,7 @@ function Shell() {
       window.removeEventListener(SIDEBAR_TOGGLE_EVENT, onToggle);
     };
   }, [narrow, toggleRail]);
-  const area = areaForPath(location.pathname);
-  // Shared credential snapshot: on a page that already loaded /admin/credentials
-  // this is a TTL hit, and a write anywhere invalidates it — no polling involved.
   const creditsAlertData = useCreditsAlert();
-  // The breadcrumb names the task area, then the section when the area holds several.
-  // Reading ?section= keeps the crumb in step with the tabs without a second route.
-  const crumb = useMemo(() => {
-    // Three routes live outside the five task areas (they are reached from inside a page,
-    // not from the rail). Naming them keeps the crumb from claiming "概览" while the
-    // operator is looking at the key list.
-    const standalone: Record<string, string> = {
-      keys: t("keys.title"),
-      media: t("media.title"),
-      updates: t("updates.title"),
-    };
-    const tail = location.pathname.replace(/^\/dashboard\/?/, "").split("/")[0];
-    if (!area) return [standalone[tail] ?? t("nav.overview")];
-    const section = sectionFor(area, new URLSearchParams(location.search).get("section"));
-    return area.sections.length > 1 ? [t(area.labelKey), t(section.labelKey)] : [t(area.labelKey)];
-  }, [area, location.search, location.pathname, t]);
   const closeNav = useCallback(() => setNavOpen(false), []);
   const signOutNow = () => {
     setBusy(true);
@@ -118,21 +118,14 @@ function Shell() {
       .catch((err: unknown) => setError(errorMessage(err)))
       .finally(() => setBusy(false));
   };
-  const navigation = (drawer: boolean) => (
+  const navigation = (
     <SidebarNav
-      // The rail collapse is a wide-viewport affordance: the sheet is always labelled.
-      collapsed={!drawer && collapsed}
-      activeAreaKey={area?.key}
-      updateAvailable={updateAvailable}
+      collapsed={!narrow && collapsed}
+      active={page}
+      updateAvailable={update.data === true}
       creditsAlert={creditsAlertData}
       onToggle={toggleRail}
-      showToggle={!drawer}
-      onNavigate={drawer ? closeNav : noop}
-      brandAction={
-        drawer ? (
-          <IconButton icon="close" label={t("common.closeDrawer")} onClick={closeNav} />
-        ) : undefined
-      }
+      onClose={narrow ? closeNav : undefined}
     />
   );
   const navMode = narrow ? "drawer" : collapsed ? "rail" : "fixed";
@@ -143,14 +136,14 @@ function Shell() {
       </a>
       {narrow ? (
         <NavigationDrawer open={navOpen} onClose={closeNav}>
-          {navigation(true)}
+          {navigation}
         </NavigationDrawer>
       ) : (
-        <aside className={sh.sidebar}>{navigation(false)}</aside>
+        <aside className={sh.sidebar}>{navigation}</aside>
       )}
       <div className={sh.workspace}>
         <HeaderBar
-          crumb={crumb}
+          current={title}
           narrow={narrow}
           navOpen={navOpen}
           onOpenNav={() => setNavOpen(true)}
@@ -158,7 +151,7 @@ function Shell() {
           busy={busy}
           onSignOut={signOutNow}
         />
-        <main id="main" className={sh.main}>
+        <main id="main" tabIndex={-1} className={sh.main}>
           <div className={sh.content}>
             <ErrorNotice message={error} />
             {/* The default admin password is still in place: the only way to clear this
@@ -167,7 +160,7 @@ function Shell() {
               <div className={sh.notice} role="status">
                 <span>
                   {t("app.bootstrapBanner")}{" "}
-                  <NavLink to="/dashboard/system?tab=account">{t("app.bootstrapAction")}</NavLink>
+                  <Link to="/dashboard/system?tab=account">{t("app.bootstrapAction")}</Link>
                 </span>
                 {/* Not an IconButton: the dismiss glyph inherits the banner's own
                     warning colour, which a generic control cannot express. */}
@@ -181,16 +174,17 @@ function Shell() {
                 </button>
               </div>
             )}
-            {/* Keyed by pathname so each navigation replays the enter transition; the
-              same class carries the vertical rhythm between sibling blocks. */}
-            <div key={location.pathname} className={s.enter}>
-              <Outlet />
-            </div>
+            <PageBoundary
+              key={page.label}
+              message={t("app.pageFailed")}
+              retry={t("common.reloadPage")}
+            >
+              <Suspense fallback={<Skeleton variant="table" label={t("common.loading")} />}>
+                <Content />
+              </Suspense>
+            </PageBoundary>
           </div>
         </main>
-        <footer className={sh.footer}>
-          <div className={sh.content}>CodeBuddy2API</div>
-        </footer>
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} />
     </div>
@@ -206,31 +200,34 @@ function Login() {
   const [visible, setVisible] = useState(false);
   const [caps, setCaps] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [shake, setShake] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (status === "authenticated") return <Navigate to="/dashboard" replace />;
+  const { state } = useLocation();
+  const title = t("login.title");
+  useEffect(() => {
+    document.title = `${title} · CodeBuddy2API`;
+  }, [title]);
+  if (status === "authenticated") {
+    const target: unknown = state?.returnTo;
+    return (
+      <Navigate
+        to={
+          typeof target === "string" && /^\/dashboard(?:[/?#]|$)/.test(target)
+            ? target
+            : "/dashboard"
+        }
+        replace
+      />
+    );
+  }
   return (
-    <div className={s.login}>
-      <div className={s.backdrop} aria-hidden="true" />
-      <div className={s.appearance}>
+    <main className={s.login}>
+      <header className={s.loginHeader}>
+        <Brand />
         <LanguageToggle />
         <Appearance />
-      </div>
-      <section className={s.intro}>
-        <div className={s.brand}>
-          <span className={s.brandIcon}>
-            <Icon name="leaf" />
-          </span>
-          CodeBuddy
-        </div>
-        <h1>{t("login.subtitle")}</h1>
-        <div className={s.orbit} aria-hidden="true">
-          <Icon name="leaf" />
-        </div>
-      </section>
-      <section className={shake ? `${s.card} ${s.loginShake}` : s.card}>
-        <Icon name="shield" />
-        <h2>{t("login.title")}</h2>
+      </header>
+      <section className={s.card}>
+        <h1>{title}</h1>
         <form
           className={s.form}
           method="post"
@@ -241,7 +238,6 @@ function Login() {
               "password",
             ) as HTMLInputElement;
             setBusy(true);
-            setShake(false);
             setError(null);
             void establishSession({ username, password, remember })
               .then(() => {
@@ -265,7 +261,6 @@ function Login() {
               .catch((err: unknown) => {
                 setPassword("");
                 setError(errorMessage(err));
-                setShake(true);
                 passwordInput.focus();
               })
               .finally(() => setBusy(false));
@@ -331,6 +326,7 @@ function Login() {
           <Button
             type="submit"
             variant="primary"
+            size="lg"
             block
             disabled={busy || !username.trim() || !password}
             aria-busy={busy}
@@ -340,12 +336,13 @@ function Login() {
           </Button>
         </form>
       </section>
-    </div>
+    </main>
   );
 }
 
 export function Guard() {
   const t = useT();
+  const { pathname, search, hash } = useLocation();
   const { status, error } = useSession();
   if (status === "checking")
     return (
@@ -365,46 +362,37 @@ export function Guard() {
             },
           }}
         />
-        <NavLink to="/dashboard/login">{t("app.backToSignIn")}</NavLink>
+        <Link to="/dashboard/login">{t("app.backToSignIn")}</Link>
       </div>
     );
-  return status === "authenticated" ? <Outlet /> : <Navigate to="/dashboard/login" replace />;
+  return status === "authenticated" ? (
+    <Outlet />
+  ) : (
+    <Navigate to="/dashboard/login" state={{ returnTo: pathname + search + hash }} replace />
+  );
 }
+
+function Workspace() {
+  const { search, hash } = useLocation();
+  const { segment = "", tag } = useParams();
+  const page = destinationFor(
+    tag ? "updates" : segment,
+    new URLSearchParams(search).get("section"),
+  );
+  if (page) return <Shell page={page} />;
+  const redirect = legacyTarget(segment, search);
+  return <Navigate to={redirect ? redirect + hash : "/dashboard"} replace />;
+}
+
 export function AppRoutes() {
-  const { search } = useLocation();
+  useLayoutEffect(initializeAppearance, []);
   return (
     <Routes>
       <Route path="/dashboard/login" element={<Login />} />
-      <Route element={<Guard />}>
-        <Route path="/dashboard" element={<Shell />}>
-          <Route index element={<TaskArea areaKey="overview" />} />
-          {navAreas
-            .filter((area) => area.path !== "/dashboard")
-            .map((area) => (
-              <Route
-                key={area.key}
-                path={area.path.replace("/dashboard/", "")}
-                element={<TaskArea areaKey={area.key} />}
-              />
-            ))}
-          {/* Old URLs keep working: they redirect into the task area that absorbed
-              them, so bookmarks and shared links never hit a 404. */}
-          {legacyRoutes.map(({ segment, target }) => (
-            <Route
-              key={segment}
-              path={segment}
-              // A retired URL that carried its own query (e.g. /dashboard/settings?tab=account)
-              // keeps it: the target forwards the search unless it sets one itself.
-              element={<Navigate to={target.includes("?") ? target : target + search} replace />}
-            />
-          ))}
-          {/* Pages the consolidated sidebar does not list yet keep their own route, so
-              their URLs (e2e suites, shared links) resolve instead of bouncing home. */}
-          <Route path="keys" element={<Keys />} />
-          <Route path="media" element={<Media />} />
-          <Route path="updates" element={<Updates />} />
-          <Route path="updates/:tag" element={<Updates />} />
-        </Route>
+      <Route path="/dashboard" element={<Guard />}>
+        <Route index element={<Workspace />} />
+        <Route path=":segment" element={<Workspace />} />
+        <Route path="updates/:tag" element={<Workspace />} />
       </Route>
       <Route path="*" element={<Navigate to="/dashboard" replace />} />
     </Routes>

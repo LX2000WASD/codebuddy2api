@@ -71,9 +71,9 @@ it("renders server preferences, allows international checkin opt-in, but never o
   });
   const post = vi.spyOn(api, "post");
   render(<Credentials />);
-  fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
-  expect(screen.getByText("目录已就绪")).toBeTruthy();
   expect(screen.getByText("同步异常")).toBeTruthy();
+  expect(screen.getByText("credits: billing unavailable")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
   expect(screen.getByRole("switch", { name: "自动签到 cn.info" })).toHaveProperty("checked", true);
   expect(screen.getByRole("switch", { name: "自动旅行 cn.info" })).toHaveProperty("checked", true);
   // The daily turn is international-only, so the domestic switch is shown but unusable.
@@ -108,15 +108,31 @@ it("renders server preferences, allows international checkin opt-in, but never o
   expect(reload).toHaveBeenCalled();
   post.mockClear();
   // Opting into the daily turn only persists; the sweep decides when the turn runs.
-  await act(async () =>
-    fireEvent.click(screen.getByRole("switch", { name: "自动活跃打卡 intl.info" })),
-  );
+  fireEvent.click(screen.getByRole("switch", { name: "自动活跃打卡 intl.info" }));
+  expect(screen.getByText(/可能消耗对话额度/)).toBeTruthy();
+  expect(patch).toHaveBeenCalledTimes(1);
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "确认开启自动打卡" })));
   expect(patch).toHaveBeenLastCalledWith("/credentials/intl", { auto_daily_chat: true });
   expect(post).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
   await act(async () => fireEvent.click(screen.getByRole("switch", { name: "自动旅行 cn.info" })));
   expect(patch).toHaveBeenLastCalledWith("/credentials/cn", { auto_travel: false });
   expect(screen.getByRole("switch", { name: "自动签到 cn.info" })).toHaveProperty("checked", true);
+  expect(post).not.toHaveBeenCalled();
+});
+
+it("retains a ready catalog alongside a failed balance sync without reporting a healthy account", async () => {
+  fixture();
+  vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
+  const post = vi.spyOn(api, "post");
+  render(<Credentials />);
+  fireEvent.click(screen.getByRole("button", { name: "查看与恢复" }));
+  const detail = within(screen.getByRole("dialog"));
+  expect(detail.getByText("目录已就绪")).toBeTruthy();
+  expect(detail.getByText("同步异常")).toBeTruthy();
+  expect(detail.getByText("失败原因：credits: billing unavailable")).toBeTruthy();
+  expect(detail.queryByText("认证正常")).toBeNull();
+  expect(await detail.findByText("暂无该凭证的请求明细")).toBeTruthy();
   expect(post).not.toHaveBeenCalled();
 });
 
@@ -201,6 +217,24 @@ it("keeps manual checkin and travel separate from the automation preference writ
   expect(screen.getByText(/签到活动未开放或已结束/)).toBeTruthy();
 });
 
+it("never spends chat credits on opening or dismissing the daily-chat confirmation", async () => {
+  fixture();
+  const post = vi.spyOn(api, "post").mockResolvedValue({
+    data: { results: [{ id: "intl", name: "intl.info", ok: true, message: "done" }] },
+  });
+  render(<Credentials />);
+  openRowMenu("intl.info");
+  fireEvent.click(screen.getByRole("button", { name: "活跃打卡 intl.info" }));
+  expect(screen.getByText(/可能消耗该账号的对话额度/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(post).not.toHaveBeenCalled();
+  openRowMenu("intl.info");
+  fireEvent.click(screen.getByRole("button", { name: "活跃打卡 intl.info" }));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "确认执行活跃打卡" })));
+  expect(post).toHaveBeenCalledTimes(1);
+  expect(post).toHaveBeenCalledWith("/credentials/intl/daily-chat", undefined, expect.anything());
+});
+
 it("shows partial completion when checkin is unavailable but departure succeeded", async () => {
   fixture();
   vi.spyOn(api, "post").mockResolvedValue({
@@ -220,7 +254,9 @@ it("shows partial completion when checkin is unavailable but departure succeeded
   });
   render(<Credentials />);
   openRowMenu("cn.info");
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "签到 cn.info" })));
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "签到并旅行 cn.info" })),
+  );
   expect(screen.getByText("部分完成")).toBeTruthy();
 });
 
@@ -253,6 +289,7 @@ it("shows server-provided travel locations and snapshot durations without trigge
   });
   const post = vi.spyOn(api, "post");
   render(<Credentials />);
+  fireEvent.click(screen.getByRole("button", { name: "任务配置 cn.info" }));
   expect(screen.getByText("旅行地点：海边书店")).toBeTruthy();
   expect(screen.getByText("查询时剩余：1 小时 2 分钟")).toBeTruthy();
   expect(screen.getByText("派遣后核验")).toBeTruthy();
@@ -330,7 +367,9 @@ it("shows nested travel diagnostics independently from checkin", async () => {
   });
   render(<Credentials />);
   openRowMenu("cn.info");
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "签到 cn.info" })));
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "签到并旅行 cn.info" })),
+  );
   expect(screen.getByText("部分完成")).toBeTruthy();
   expect(screen.getByText("地点配置")).toBeTruthy();
   expect(screen.getByText(/HTTP 404/)).toBeTruthy();
@@ -365,6 +404,8 @@ it("reports a batch run as a toast that lists only the unfinished accounts", asy
     },
   });
   render(<Credentials />);
+  fireEvent.click(screen.getByRole("button", { name: "批量操作" }));
+  expect(screen.getByText(/不受筛选和勾选影响/)).toBeTruthy();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "同步全部余额" })));
   expect(post).toHaveBeenLastCalledWith("/sync", undefined, expect.anything());
   expect(screen.getByText("已完成 1 · 未完成 1")).toBeTruthy();

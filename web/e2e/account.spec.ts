@@ -82,7 +82,9 @@ test("account changes adopt the new CSRF and revoked sessions require the new pa
   await expect(page.getByRole("alert")).toContainText("用户名或密码错误");
   await page.getByLabel("密码", { exact: true }).fill("new-password");
   await page.getByRole("button", { name: "进入工作台" }).click();
-  await expect(page.getByRole("heading", { name: "运行概览" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "管理账户", selected: true })).toBeVisible();
+  await expect(page.getByLabel("用户名", { exact: true })).toHaveValue("root");
+  await expect(page.getByLabel("当前管理密码", { exact: true })).toHaveValue("");
 });
 
 test("mismatched password confirmation does not write the account", async ({ page }) => {

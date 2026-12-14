@@ -1,17 +1,17 @@
 # Fusion 管理面 API 契约（codebuddy2api 融合层）
 
-> 适用范围：codebuddy2api local/main（上游 v1.3.6 基座 + 本地融合层）。
+> 适用范围：codebuddy2api `local/main` 的管理与诊断扩展。部署版本见 `GET /healthz` 的 `version`；同版本的本地构建还须核对镜像提交号。
 > 本文件是**前后端对接的唯一契约**，由 Fusion-B（可观测性与告警体系）维护。
 > 前端（Fusion-C）按本文档实现；后端字段新增保持向后兼容，破坏性变更须先改本文档。
 > 本地层契约：**中文单源，暂无英文版**（其余用户文档中英成对）；端点行为概览见 [advanced.md](advanced.md#apis-and-authentication)，字段级定义以本文为准。
 
 ## 0. 通用约定
 
-- 所有 `/admin/*` 端点复用现有管理面鉴权：会话 Cookie（+ CSRF Token，POST/PUT/PATCH/DELETE）或 `Authorization: Bearer <API key>` / `X-Api-Key`。鉴权失败 401；CSRF/Origin 失败 403；未配置 API key 时 503。
+- `/admin/*` 使用管理账户会话 Cookie，推理 API key 不能替代登录。默认启用 CSRF 保护：除登录外，写请求和 `/admin/oauth/poll` 需要受信任的 `Origin` 与登录时返回的 `X-CSRF-Token`。会话无效返回 401，CSRF/Origin 校验失败返回 403，管理账户未初始化或会话存储被锁定返回 503。
 - 时间戳均为 Unix epoch 秒（浮点），除非字段名以 `_ms` / `_at` 后缀显式标注；`_at` 亦为 epoch 秒。
 - 错误响应沿用现有信封：`{"error": {"message": <中文消息>, "type": "admin_error"}}`，HTTP 状态码 400（参数无效）/ 404（不存在）/ 503（存储降级）/ 500（内部错误）。
 - 管理面所有响应带 `Cache-Control: no-store`（已有中间件行为）。
-- 未登录会话可访问的端点仅 `GET /healthz` 与 `POST /admin/session`（已有）。
+- `GET /healthz` 无需登录。`GET /admin/session` 可查询登录状态，`POST /admin/session` 用于登录。
 
 ---
 
@@ -25,7 +25,7 @@
 ```json
 {
   "service": "codebuddy2api",
-  "version": "1.3.2-local",
+  "version": "1.5.2",
   "status": "ok" | "degraded",
   "total": 5,          // 凭证池账号总数
   "healthy": 3,        // 可用（ready）账号数
@@ -35,7 +35,7 @@
 ```
 
 - 判定口径（与凭证池 inventory 的 health 同源）：`ready` = 启用（enabled）且无错误（error）且认证未熔断（fail_until<=now）且 token 未过期。`total` 为池内全部账号（含 disabled）。凭证池未初始化时 `total=0, healthy=0, servable=false, status="degraded"`，HTTP 503。
-- 该端点不读审计库、不触发同步、不持有锁，可高频探活。
+- 该端点在线程池中短暂持有凭证池锁读取快照，不查询审计库、不发起上游请求。`healthy` 是本地就绪数，不能证明目标模型可用或近期有成功请求。
 
 ## 2. 服务详细状态：`GET /admin/status`（强校验）
 
@@ -44,7 +44,7 @@
 ```json
 {
   "service": "codebuddy2api",
-  "version": "1.3.2-local",
+  "version": "1.5.2",
   "uptime_seconds": 3612.4,
   "generated_at": 1718083200.0,
   "pool": {
@@ -124,6 +124,8 @@
 ---
 
 ## 4. 统计增强（分位数 / 维度切分 / tokens 每秒）
+
+从概览跳转失败明细时，将 `/admin/dashboard` 的 `range.start`、`range.end` 原样传给 `GET /admin/logs?kind=request&status=error&since=…&until=…`。两端均包含，单位为 Unix 秒，允许小数；可只给一端，省略表示该端不额外限制。负数、非有限值、非法数值或起点晚于终点返回 400。时间条件与其他筛选及游标同时生效。汇总保留时间可能长于明细；`cancelled` 不属于 `error`。
 
 ### 4.1 `GET /admin/stats/summary?days=7`
 
@@ -389,7 +391,7 @@
 
 ```json
 {
-  "service": "codebuddy2api", "version": "1.3.2-local",
+  "service": "codebuddy2api", "version": "1.5.2",
   "kind": "credits_expiring", "severity": "warning",
   "title": "标题", "detail": "详情", "account_id": "9b2c",
   "context": {"remaining_credits": 120.0, "days_remaining": 2.1},

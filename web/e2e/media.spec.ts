@@ -134,6 +134,11 @@ async function mockMedia(page: Page, options: { configured?: boolean; locked?: b
 
 test("media page: grid, preview drawer and settings drawer validation", async ({ page }) => {
   const { patches } = await mockMedia(page);
+  const lists: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/admin/media/assets" || path === "/admin/media/tasks") lists.push(path);
+  });
   await page.goto("/dashboard/media");
   await expect(page.getByRole("heading", { name: "媒体生成", exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toContainText("未配置资源访问地址");
@@ -156,8 +161,10 @@ test("media page: grid, preview drawer and settings drawer validation", async ({
   await expect(dialog).toContainText("资源详情");
   await dialog.getByRole("button", { name: "关闭抽屉" }).click();
 
+  expect(lists).toEqual(["/admin/media/assets"]);
   await page.getByRole("tab", { name: "视频任务" }).click();
   await expect(page.getByRole("cell", { name: "task-in-progress" })).toBeVisible();
+  expect(lists).toEqual(["/admin/media/assets", "/admin/media/tasks"]);
   await expect(page.getByRole("button", { name: "查询状态" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "模型", exact: true })).toHaveCount(0);
 

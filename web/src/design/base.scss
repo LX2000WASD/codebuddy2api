@@ -23,9 +23,10 @@
   /* Control geometry. --control-min-w is the narrowest a field may be squeezed to in a
      wrapping toolbar: below it the placeholder stops being readable (P2-4 measured the
      filter inputs at 59px for an intended 132px). */
-  --control-h-sm: 28px;
-  --control-h-md: 34px;
-  --control-h-lg: 40px;
+  --control-h-sm: 30px;
+  --control-h-md: 36px;
+  --control-h-lg: 44px;
+  --control-h-touch: 44px;
   --control-min-w: 132px;
   --switch-w: 36px;
   --switch-h: 20px;
@@ -51,7 +52,7 @@
      with its badges, narrow enough that one long note cannot take the whole viewport. */
   --table-cell-max: 200px;
   /* The narrowest the table may get before it scrolls instead of squeezing its columns. */
-  --table-min-width: 880px;
+  --table-min-width: 100%;
   /* Soft edge under a pinned table column (the actions column scrolls over content). */
   --table-pinned-shadow: -12px 0 12px -10px var(--shadow);
   --scrollbar-size: 10px;
@@ -105,28 +106,9 @@ html {
   background: var(--accent-subtle);
 }
 
-/* Thin, tokenised scrollbars. Table paints a scroll strip as an affordance, so its thumb
-   has to be visible — but 17px of system chrome per axis is not a design decision. */
-* {
-  scrollbar-color: var(--border) transparent;
-  scrollbar-width: thin;
-}
-
-::-webkit-scrollbar {
-  width: var(--scrollbar-size);
-  height: var(--scrollbar-size);
-}
-
-::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: var(--radius-full);
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: var(--border-strong);
-}
-
-::-webkit-scrollbar-track,
-::-webkit-scrollbar-corner {
-  background: transparent;
+@media (pointer: coarse) {
+  :root {
+    --control-h-sm: 40px;
+    --control-h-md: var(--control-h-touch);
+  }
 }

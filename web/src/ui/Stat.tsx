@@ -4,6 +4,11 @@ import s from "./Stat.module.scss";
 
 export type StatTone = "neutral" | "good" | "warn" | "bad";
 
+/** Keep the related metrics together on narrow screens, without an orphaned fourth item. */
+export function StatGrid({ children }: { children: ReactNode }) {
+  return <div className={s.grid}>{children}</div>;
+}
+
 export type StatProps = {
   /** What the number is ("P95 延迟", "累计请求"). */
   label: ReactNode;

@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import json
+import time
 import unittest
 from unittest.mock import patch
 
@@ -23,7 +24,7 @@ from app.observability import AuditMiddleware
 from tests import test_region_routing as fixtures
 
 
-class ManagedRoutingTests(fixtures.RegionRoutingTests):
+class ManagedRoutingTests(fixtures.RegionRoutingFixture):
     def setUp(self):
         super().setUp()
         self.control = ControlStore(self.root / "control.sqlite3")
@@ -247,6 +248,40 @@ class ManagedRoutingTests(fixtures.RegionRoutingTests):
             self.management.admin_delete_guard("intl-work.info")
         self.management.admin_set_credential_enabled(identity, True)
         self.post_ok("chat/completions", self.payload(), {"intl-work"})
+
+    def test_log_key_filter_combines_with_outcome_and_paging(self):
+        key = "k_abcdefghijkl"
+        started = time.time()
+        for index, (identity, outcome) in enumerate(((key, "error"), ("anonymous", "error"),
+                                                     (key, "success"), (key, "error"))):
+            self.audit.record_request({"id": f"entry-{index}", "api_key": identity, "outcome": outcome,
+                                       "started_at": started - index, "model": "shared-model"})
+        query = {"kind": "request", "status": "error", "api_key": key, "limit": 1}
+        first = self.client.get("/admin/logs", params=query).json()
+        self.assertEqual([row["id"] for row in first["items"]], ["entry-0"])
+        second = self.client.get("/admin/logs", params={**query, "cursor": first["next_cursor"]}).json()
+        self.assertEqual([row["id"] for row in second["items"]], ["entry-3"])
+        self.assertFalse(second["has_more"])
+
+    def test_failed_request_window_preserves_fractional_boundaries_across_pages(self):
+        start = int(time.time()) - 30 + .125
+        for index, outcome in enumerate(("error", "error", "cancelled", "error", "error")):
+            self.audit.record_request({"id": f"window-{index}", "outcome": outcome,
+                                       "started_at": start + index / 4, "model": "shared-model"})
+        query = {"status": "error", "since": start + .25, "until": start + .75, "limit": 1}
+        first = self.client.get("/admin/logs", params=query).json()
+        self.assertEqual([row["id"] for row in first["items"]], ["window-3"])
+        second = self.client.get("/admin/logs", params={**query, "cursor": first["next_cursor"]}).json()
+        self.assertEqual([row["id"] for row in second["items"]], ["window-1"])
+        self.assertFalse(second["has_more"])
+        point = self.client.get("/admin/logs", params={**query, "until": query["since"]}).json()
+        self.assertEqual([row["id"] for row in point["items"]], ["window-1"])
+
+    def test_invalid_log_window_is_not_an_unfiltered_query(self):
+        for query in ({"since": "NaN"}, {"until": "inf"}, {"since": "-1"}, {"until": ""},
+                      {"since": "bad"}, {"since": "100", "until": "99"}):
+            with self.subTest(query=query):
+                self.assertEqual(self.client.get("/admin/logs", params=query).status_code, 400)
 
     def test_managed_log_clear_preserves_stats_and_full_clear_is_guarded(self):
         self.post_ok("chat/completions", self.payload(), fixtures.PROFILES)

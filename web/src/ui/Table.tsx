@@ -200,15 +200,17 @@ export function Table<T>({
     };
   }, [measured.overflowing]);
 
-  const ids = rows.map(rowKey);
-  const selectedVisible = selection ? ids.filter((id) => selection.selected.has(id)) : [];
-  const allSelected = Boolean(selection) && ids.length > 0 && selectedVisible.length === ids.length;
-  const someSelected = selectedVisible.length > 0 && !allSelected;
+  const ids = selection ? rows.map(rowKey) : [];
+  const selectedCount = selection
+    ? ids.reduce((count, id) => count + Number(selection.selected.has(id)), 0)
+    : 0;
+  const allSelected = ids.length > 0 && selectedCount === ids.length;
+  const someSelected = selectedCount > 0 && !allSelected;
   const selectAll = useRef<HTMLInputElement>(null);
   useEffect(() => {
     // `indeterminate` is a DOM property, not something React can set from a prop.
     if (selectAll.current) selectAll.current.indeterminate = someSelected;
-  }, [someSelected]);
+  }, [someSelected, cards]);
   const toggleAll = () => {
     if (!selection) return;
     const next = new Set(selection.selected);
@@ -216,6 +218,15 @@ export function Table<T>({
     else for (const id of ids) next.add(id);
     selection.onChange(next);
   };
+  const headerCheckbox = selection && selection.headerCheckbox !== false && (
+    <input
+      ref={selectAll}
+      type="checkbox"
+      aria-label={selection.selectAllLabel}
+      checked={allSelected}
+      onChange={toggleAll}
+    />
+  );
   const toggleRow = (id: string) => {
     if (!selection) return;
     const next = new Set(selection.selected);
@@ -268,60 +279,71 @@ export function Table<T>({
     const pairs = columns
       .filter((column) => !column.cardHidden)
       .sort((left, right) => Number(left.actions ?? false) - Number(right.actions ?? false));
+    const sortable = onSort && pairs.filter((column) => column.sortable);
     return (
-      <ul className={join(s.cards, className)} aria-label={label}>
-        {rows.map((row) => {
-          const id = rowKey(row);
-          const selected = selection?.selected.has(id) ?? false;
-          return (
-            <li key={id} className={s.card} data-selected={selected ? "true" : undefined}>
-              {selection && (
-                <div className={s.cardHead}>
-                  <input
-                    type="checkbox"
-                    aria-label={selection.rowLabel(row)}
-                    checked={selected}
-                    onChange={() => toggleRow(id)}
-                  />
-                </div>
-              )}
-              <dl className={s.pairs}>
-                {pairs.map((column) => {
-                  const columnLabel = column.label ?? column.header;
-                  const direction = directionOf(column);
-                  return (
+      <>
+        {(headerCheckbox || !!sortable?.length) && (
+          <div className={s.cardTools}>
+            {selection && headerCheckbox && (
+              <label>
+                {headerCheckbox}
+                {selection.selectAllLabel}
+              </label>
+            )}
+            {sortable?.map((column) => {
+              const name = column.label ?? column.header;
+              const direction = directionOf(column);
+              return (
+                <button
+                  key={column.id}
+                  type="button"
+                  className={s.cardSort}
+                  aria-pressed={direction !== "none"}
+                  aria-label={sortName ? sortName(name, direction) : name}
+                  onClick={() => onSort?.(column.id)}
+                >
+                  {name}
+                  <span className={s.sortArrow} aria-hidden="true">
+                    {arrow(column)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <ul className={join(s.cards, className)} aria-label={label}>
+          {rows.map((row) => {
+            const id = rowKey(row);
+            const selected = selection?.selected.has(id) ?? false;
+            return (
+              <li key={id} className={s.card} data-selected={selected ? "true" : undefined}>
+                {selection && (
+                  <div className={s.cardHead}>
+                    <input
+                      type="checkbox"
+                      aria-label={selection.rowLabel(row)}
+                      checked={selected}
+                      onChange={() => toggleRow(id)}
+                    />
+                  </div>
+                )}
+                <dl className={s.pairs}>
+                  {pairs.map((column) => (
                     <div
                       key={column.id}
                       className={column.actions ? s.pairActions : s.pair}
                       data-column={column.id}
                     >
-                      <dt className={s.cardLabel}>
-                        {column.sortable && onSort ? (
-                          <button
-                            type="button"
-                            className={s.cardSort}
-                            aria-pressed={direction !== "none"}
-                            aria-label={sortName ? sortName(columnLabel, direction) : columnLabel}
-                            onClick={() => onSort(column.id)}
-                          >
-                            {columnLabel}
-                            <span className={s.sortArrow} aria-hidden="true">
-                              {arrow(column)}
-                            </span>
-                          </button>
-                        ) : (
-                          columnLabel
-                        )}
-                      </dt>
+                      <dt className={s.cardLabel}>{column.label ?? column.header}</dt>
                       <dd className={join(s.cardValue, column.className)}>{column.cell(row)}</dd>
                     </div>
-                  );
-                })}
-              </dl>
-            </li>
-          );
-        })}
-      </ul>
+                  ))}
+                </dl>
+              </li>
+            );
+          })}
+        </ul>
+      </>
     );
   }
 
@@ -354,15 +376,7 @@ export function Table<T>({
             <tr>
               {selection && (
                 <th scope="col" className={join(s.headCell, s.selectCell)}>
-                  {selection.headerCheckbox === false ? null : (
-                    <input
-                      ref={selectAll}
-                      type="checkbox"
-                      aria-label={selection.selectAllLabel}
-                      checked={allSelected}
-                      onChange={toggleAll}
-                    />
-                  )}
+                  {headerCheckbox}
                 </th>
               )}
               {columns.map((column) => (

@@ -17,6 +17,7 @@ import {
   Panel,
   ResourceState,
   Stat,
+  StatGrid,
 } from "../ui";
 import { UpdateProgress, type UpdateJob } from "../UpdateProgress";
 import s from "./Updates.module.scss";
@@ -337,7 +338,7 @@ export function Updates() {
       <ErrorNotice message={d?.error ?? null} />
       {d && (
         <>
-          <div className={s.stats}>
+          <StatGrid>
             <Stat
               label={t("updates.current")}
               value={`v${d.current}`}
@@ -374,7 +375,7 @@ export function Updates() {
               icon="clock"
             />
             <MirrorCard mirror={d.mirror} onOpen={() => setMirrorOpen(true)} />
-          </div>
+          </StatGrid>
           <DrawerPresence>
             {mirrorOpen && (
               <MirrorDrawer

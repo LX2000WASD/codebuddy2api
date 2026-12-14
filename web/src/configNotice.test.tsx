@@ -42,7 +42,7 @@ describe("configuration source notice", () => {
     );
     const post = vi.spyOn(api, "post").mockResolvedValue({ data: { muted: true } } as never);
     render(<Dashboard />);
-    expect(await screen.findByText("配置来源分散")).toBeTruthy();
+    fireEvent.click(await screen.findByText("配置来源分散"));
     expect(screen.getByText(/max_images、stream_mode/)).toBeTruthy();
     expect(screen.getByText("python3 converter.py config migrate")).toBeTruthy();
     // Dismissal is confirmed in a drawer before the API call.

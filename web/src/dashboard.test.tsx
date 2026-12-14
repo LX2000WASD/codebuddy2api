@@ -94,6 +94,61 @@ describe("dashboard granularity", () => {
   });
 });
 
+describe("failure drill-down", () => {
+  const payload = {
+    summary: { requests: 2, success: 1, error: 1, success_rate: 0.5 },
+    series: [],
+    profiles: [],
+    models: [],
+    storage: {},
+    health: { credentials: [] },
+  };
+
+  it("uses the current server window without rounding fractional seconds", async () => {
+    vi.spyOn(api, "get")
+      .mockResolvedValueOnce({
+        data: { ...payload, range: { start: 1789344000, end: 1789400001.12789 } },
+      })
+      .mockResolvedValueOnce({
+        data: { ...payload, range: { start: 1789257600.25, end: 1789400063.625 } },
+      });
+    render(<Dashboard />);
+    const link = () => screen.getByRole("link", { name: "查看失败请求" });
+    await waitFor(() =>
+      expect(link().getAttribute("href")).toBe(
+        "/dashboard/requests?status=error&since=1789344000&until=1789400001.12789",
+      ),
+    );
+    choose(screen.getByLabelText("统计时间范围"), "30");
+    await waitFor(() =>
+      expect(link().getAttribute("href")).toBe(
+        "/dashboard/requests?status=error&since=1789257600.25&until=1789400063.625",
+      ),
+    );
+  });
+
+  it("keeps the drill-down usable even when the response has no breakdown or series", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: { summary: payload.summary, range: { start: 0, end: 552.25 } },
+    });
+    render(<Dashboard />);
+    const link = await screen.findByRole("link", { name: "查看失败请求" });
+    expect(link.getAttribute("href")).toBe("/dashboard/requests?status=error&since=0&until=552.25");
+    expect(screen.getByText("暂无账号状态")).toBeTruthy();
+    expect(screen.getByText("暂无可绘制的时段记录")).toBeTruthy();
+  });
+
+  it.each([undefined, { start: 123 }, { end: 456 }, { start: 123, end: 100 }])(
+    "does not invent bounds for %j",
+    async (range) => {
+      vi.spyOn(api, "get").mockResolvedValue({ data: { ...payload, range } });
+      render(<Dashboard />);
+      expect(await screen.findByText("统计起止时间未知")).toBeTruthy();
+      expect(screen.queryByRole("link", { name: "查看失败请求" })).toBeNull();
+    },
+  );
+});
+
 describe("official credits", () => {
   it("shows an unlimited enterprise tenant without a numeric balance", async () => {
     vi.spyOn(api, "get").mockResolvedValue({
@@ -115,13 +170,41 @@ describe("official credits", () => {
       },
     });
     render(<Dashboard />);
+    fireEvent.click(await screen.findByText("官方账号余额"));
     expect(await screen.findByText("无限")).toBeTruthy();
     expect(screen.getByText("12.5")).toBeTruthy();
   });
 });
 
-describe("overview cards and usage trend", () => {
-  it("renders KPI cards with prior-period deltas and a three-series trend", async () => {
+describe("overview and usage trend", () => {
+  it("promotes blocked accounts even when their authentication snapshot says ready", async () => {
+    const ready = { enabled: true, health: "ready", profile: "cn-cli" };
+    vi.spyOn(api, "get").mockResolvedValue({
+      data: {
+        summary: { requests: 0 },
+        series: [],
+        models: [],
+        profiles: [],
+        health: {
+          credentials: [
+            ...["A", "B", "C"].map((name) => ({ ...ready, name })),
+            { ...ready, name: "D", restricted: true, enabled: false },
+          ],
+        },
+      },
+    });
+    render(<Dashboard />);
+    expect(await screen.findByText("D")).toBeTruthy();
+    expect(screen.getByText("被官方限制（停权）")).toBeTruthy();
+    expect(screen.queryByText("人工停用")).toBeNull();
+    expect(screen.getByRole("link", { name: /待处理账号.*1/ }).getAttribute("href")).toBe(
+      "/dashboard/routing?section=credentials&attention=1",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "全部账号状态" }));
+    expect(await screen.findByText("C")).toBeTruthy();
+  });
+
+  it("shows prior-period deltas and precise provenance alongside the trend", async () => {
     vi.spyOn(api, "get").mockResolvedValue({
       data: {
         summary: {
@@ -137,6 +220,8 @@ describe("overview cards and usage trend", () => {
           reasoning_tokens: 5000,
           credit: 42,
           p95_duration_ms: 23900,
+          p95_source: "detail_exact",
+          p95_coverage: 0.9999,
         },
         previous: { requests: 100, credit: 40 },
         series: [
@@ -171,10 +256,14 @@ describe("overview cards and usage trend", () => {
     render(<Dashboard />);
     expect(await screen.findByText("较上周期 +100.0%")).toBeTruthy();
     expect(screen.getByText("较上周期 +5.0%")).toBeTruthy();
-    expect(screen.getByText("P95 延迟 23.9s")).toBeTruthy();
+    expect(screen.getByText("23.9 s")).toBeTruthy();
+    expect(screen.getByText("明细实测 · 覆盖 99.99%")).toBeTruthy();
+    fireEvent.click(screen.getByText("Token 用量"));
     expect(screen.getByText("缓存命中率 75.0%")).toBeTruthy();
     expect(screen.getByText(/^推理 Token/)).toBeTruthy();
     const chart = screen.getByRole("img", { name: "按日用量趋势" });
+    expect(chart.querySelector('path[data-series="error"]')).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "对比" }));
     expect(chart.querySelectorAll("path[data-series]")).toHaveLength(3);
     fireEvent.focus(chart);
     expect(await screen.findByRole("tooltip", { name: /2026-09-14/ })).toBeTruthy();

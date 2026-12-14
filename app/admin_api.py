@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import io
 import json
+import math
 import os
 import sqlite3
 from pathlib import Path
@@ -981,10 +982,24 @@ def install_admin(app, config, gateway):
             raise ValueError("limit 必须为整数") from None
         if not 1 <= limit <= 200:
             raise ValueError("limit 必须为 1 至 200")
-        filters = {key: params[key] for key in ("model", "credential", "profile", "status", "search", "client_ip", "type")
-                   if key in params}
+        fields = ("model", "credential", "profile", "status", "search", "client_ip", "api_key", "type")
+        filters = {key: params[key] for key in fields if key in params}
         if any(len(value) > 256 for value in filters.values()) or len(params.get("cursor", "")) > 2048:
             raise ValueError("日志筛选参数过长")
+        # Dashboard windows are inclusive epoch seconds. Keep fractional seconds
+        # so the first page and its cursors use the exact same upper bound.
+        for key in ("since", "until"):
+            if key not in params:
+                continue
+            try:
+                stamp = float(params[key])
+            except ValueError:
+                raise ValueError(f"{key} 必须为 Unix 秒数") from None
+            if not math.isfinite(stamp) or stamp < 0:
+                raise ValueError(f"{key} 必须为非负有限秒数")
+            filters[key] = stamp
+        if filters.get("since", 0) > filters.get("until", math.inf):
+            raise ValueError("开始时间不能晚于结束时间")
         result = await run_in_threadpool(audit.list_records, kind, limit, params.get("cursor"), **filters)
         if result.get("degraded"):
             return error_response(503, "日志暂时无法读取，请检查审计存储状态")

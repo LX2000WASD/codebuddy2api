@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   api,
   errorMessage,
@@ -10,10 +10,14 @@ import {
   useResource,
   type RecordValue,
 } from "../api";
+import { activeModelCooldown, credentialHealthLabel, needsAttention } from "../credentialHealth";
+import { t, useDateFormat, useT } from "../i18n";
+import { changePercent, CostCards } from "../insights";
 import {
   Badge,
   Button,
   Cluster,
+  ConsoleLink,
   Drawer,
   DrawerPresence,
   Empty,
@@ -26,13 +30,21 @@ import {
   Table,
   type TableColumn,
 } from "../ui";
+import { KpiCards, UsageTrend } from "../UsageOverview";
 import { Fields, profileLabel } from "../values";
 import s from "./Dashboard.module.scss";
-import { CostCards } from "../insights";
-import { KpiCards, UsageTrend } from "../UsageOverview";
-import { t, useDateFormat, useT } from "../i18n";
 
-function normalize(value: unknown): RecordValue & {
+export { Trend } from "../Trend";
+
+function countedRows(value: unknown, field: string) {
+  if (value == null) return [];
+  const rows = list(value, field);
+  if (rows.some((row) => number(row.requests) === null))
+    throw new Error(t("dash.invalidCount", { field }));
+  return rows;
+}
+
+type Snapshot = {
   summary: RecordValue;
   previous: RecordValue | null;
   series: RecordValue[];
@@ -42,85 +54,168 @@ function normalize(value: unknown): RecordValue & {
   storage: RecordValue;
   range: RecordValue;
   config_notice: RecordValue | null;
-} {
+  official_credits: unknown;
+  generated_at: unknown;
+  degraded: boolean;
+};
+
+function normalize(value: unknown): Snapshot {
   const d = object(value);
-  for (const field of ["series", "models", "profiles"]) {
-    if (list(d[field], field).some((row) => number(row.requests) === null))
-      throw new Error(`${field} 中存在未知请求量，不能绘制为 0`);
-  }
   return {
-    ...d,
     summary: object(d.summary, t("dash.summary")),
-    previous:
-      d.previous === null || d.previous === undefined ? null : object(d.previous, "上周期汇总"),
-    series: list(d.series, "趋势"),
-    models: list(d.models, "模型排行"),
-    profiles: list(d.profiles, t("dash.profileUsage")),
-    health: object(d.health, "健康状态"),
-    storage: object(d.storage, "存储状态"),
-    range: d.range === undefined ? {} : object(d.range, t("dash.window")),
+    previous: d.previous == null ? null : object(d.previous, t("dash.previous")),
+    series: countedRows(d.series, t("dash.chart")),
+    models: countedRows(d.models, t("dash.modelRank")),
+    profiles: countedRows(d.profiles, t("dash.profileUsage")),
+    health: object(d.health ?? {}, t("dash.accounts")),
+    storage: object(d.storage ?? {}, t("dash.storage")),
+    range: object(d.range ?? {}, t("dash.window")),
     config_notice:
-      d.config_notice === undefined || d.config_notice === null
-        ? null
-        : object(d.config_notice, t("dash.configNoticeTitle")),
+      d.config_notice == null ? null : object(d.config_notice, t("dash.configNoticeTitle")),
+    official_credits: d.official_credits,
+    generated_at: d.generated_at,
+    degraded: d.degraded === true,
   };
 }
 
-/** "启用/手动停用 + 健康状态" as one badge tone, shared by both credential panels. */
-function healthTone(c: RecordValue): "good" | "warn" | "neutral" {
-  if (c.enabled === false) return "neutral";
-  return c.health === "ready" ? "good" : "warn";
-}
+const ACCOUNTS = "/dashboard/routing?section=credentials";
+const PREVIEW_SIZE = 3;
 
-function Health({ data }: { data: RecordValue }) {
+function AccountRows({ rows }: { rows: RecordValue[] }) {
   const t = useT();
-  if (!Array.isArray(data.credentials)) return <Fields data={data} />;
-  const credentials = list(data.credentials);
-  if (!credentials.length) return <Empty title={t("dash.credentialHealthEmpty")} />;
+  const now = Date.now() / 1000;
   return (
     <ul className={s.healthList}>
-      {credentials.map((c, i) => (
-        <li key={i} className={s.healthRow}>
-          <div className={s.healthIdentity}>
-            <strong>{text(c.name ?? c.filename)}</strong>
-            <small>{profileLabel(text(c.profile))}</small>
-          </div>
-          <div className={s.healthState}>
-            <Badge tone={healthTone(c)}>
-              {c.enabled === false
-                ? t("dash.status.manual")
-                : c.health === "ready"
-                  ? t("dash.status.ready")
-                  : text(c.health)}
-            </Badge>
-            {Array.isArray(c.cooldowns) && c.cooldowns.length > 0 && (
-              <small>{t("dash.modelCooldowns", { n: c.cooldowns.length })}</small>
-            )}
-          </div>
-        </li>
-      ))}
+      {rows.map((row, i) => {
+        let cooling = 0;
+        if (Array.isArray(row.cooldowns)) {
+          for (const item of row.cooldowns) if (activeModelCooldown(item, now)) cooling++;
+        }
+        return (
+          <li key={i} className={s.healthRow}>
+            <div className={s.identity}>
+              <strong>{text(row.name ?? row.filename)}</strong>
+              <small>{profileLabel(text(row.profile))}</small>
+            </div>
+            <div className={s.state}>
+              <Badge tone={needsAttention(row) ? "warn" : "neutral"}>
+                {credentialHealthLabel(row)}
+              </Badge>
+              {cooling > 0 && <small>{t("dash.modelCooldowns", { n: cooling })}</small>}
+            </div>
+          </li>
+        );
+      })}
     </ul>
   );
 }
 
-/** One balance row, with the account name already resolved for the table. */
-type BalanceRow = { key: string; name: string; credits: RecordValue | null; row: RecordValue };
+function Accounts({ health }: { health?: RecordValue }) {
+  const t = useT();
+  const [showAll, setShowAll] = useState(false);
+  const snapshot = useMemo(() => {
+    if (!Array.isArray(health?.credentials)) return null;
+    const rows = list(health.credentials);
+    // Prioritize actionable accounts without reordering the inventory or conflating
+    // the enable switch with authentication, model eligibility or site availability.
+    const preview: RecordValue[] = [];
+    let attention = 0;
+    let enabled: number | null = 0;
+    for (const row of rows) {
+      if (typeof row.enabled !== "boolean") enabled = null;
+      else if (row.enabled && enabled !== null) enabled++;
+      if (needsAttention(row)) {
+        if (attention < PREVIEW_SIZE) {
+          preview.splice(attention, 0, row);
+          if (preview.length > PREVIEW_SIZE) preview.pop();
+        }
+        attention++;
+      } else if (preview.length < PREVIEW_SIZE) preview.push(row);
+    }
+    return { rows, preview, enabled, attention };
+  }, [health]);
+  return (
+    <Panel
+      title={t("dash.accounts")}
+      action={
+        <ConsoleLink className={s.link} href={ACCOUNTS}>
+          {t("dash.manageAccounts")} <Icon name="arrow" size="sm" />
+        </ConsoleLink>
+      }
+    >
+      <div className={s.accounts}>
+        {snapshot ? (
+          <>
+            <div className={s.accountSummary}>
+              <span>
+                {snapshot.enabled === null
+                  ? t("dash.accountsTotal", { n: metric(snapshot.rows.length) })
+                  : t("dash.accountsEnabled", {
+                      n: metric(snapshot.enabled),
+                      total: metric(snapshot.rows.length),
+                    })}
+              </span>
+              <ConsoleLink className={s.link} href={`${ACCOUNTS}&attention=1`}>
+                {t("dash.accountAttention")}
+                <strong className={snapshot.attention ? s.attention : undefined}>
+                  {metric(snapshot.attention)}
+                </strong>
+                <Icon name="arrow" size="sm" />
+              </ConsoleLink>
+            </div>
+            {snapshot.rows.length ? (
+              <AccountRows rows={snapshot.preview} />
+            ) : (
+              <p className={s.note}>{t("dash.credentialHealthEmpty")}</p>
+            )}
+          </>
+        ) : health && Object.keys(health).length ? (
+          <Fields data={health} />
+        ) : (
+          <p className={s.note}>{t("dash.accountsUnknown")}</p>
+        )}
+        <div className={s.accountActions}>
+          <ConsoleLink className={s.link} href="/dashboard/routing">
+            {t("dash.routes")} <Icon name="arrow" size="sm" />
+          </ConsoleLink>
+          {snapshot && snapshot.rows.length > PREVIEW_SIZE && (
+            <Button size="sm" onClick={() => setShowAll(true)}>
+              {t("dash.allAccounts")}
+            </Button>
+          )}
+        </div>
+      </div>
+      <DrawerPresence>
+        {showAll && snapshot && (
+          <Drawer
+            title={t("dash.allAccounts")}
+            closeLabel={t("common.closeDrawer")}
+            onClose={() => setShowAll(false)}
+          >
+            <AccountRows rows={snapshot.rows} />
+          </Drawer>
+        )}
+      </DrawerPresence>
+    </Panel>
+  );
+}
 
 function OfficialCredits({ value }: { value: unknown }) {
   const t = useT();
   const format = useDateFormat();
+  if (value == null) return <p className={s.note}>{t("dash.balanceEmpty")}</p>;
   const entries = Object.entries(object(value));
   if (!entries.length) return <Empty title={t("dash.balanceSnapshotEmpty")} />;
-  const rows: BalanceRow[] = entries.map(([key, entry], index) => {
+  const rows = entries.map(([key, entry]) => {
     const row = object(entry);
     return {
-      key: String(index),
+      key,
       name: typeof row.name === "string" ? row.name : (key.split(/[\\/]/).at(-1) ?? key),
       credits: row.credits ? object(row.credits) : null,
       row,
     };
   });
-  const columns: TableColumn<BalanceRow>[] = [
+  const columns: TableColumn<(typeof rows)[number]>[] = [
     { id: "name", header: t("dash.credentials"), cell: (row) => row.name },
     {
       id: "balance",
@@ -133,65 +228,236 @@ function OfficialCredits({ value }: { value: unknown }) {
     {
       id: "sync",
       header: t("dash.syncStatus"),
-      cell: (row) =>
-        row.row.error ? (
+      cell: ({ row }) =>
+        row.error ? (
           <Badge tone="warn">{t("dash.status.syncError")}</Badge>
+        ) : typeof row.fetched_at === "number" ? (
+          format.dateTime(new Date(row.fetched_at * 1000))
         ) : (
-          <span>
-            {typeof row.row.fetched_at === "number"
-              ? format.dateTime(new Date(row.row.fetched_at * 1000))
-              : t("dash.syncTimeUnknown")}
-          </span>
+          t("dash.syncTimeUnknown")
         ),
     },
   ];
   return (
-    <Table
-      columns={columns}
-      rows={rows}
-      rowKey={(row) => row.key}
-      label={t("dash.balanceTitle")}
-      scroll
-    />
+    <Table columns={columns} rows={rows} rowKey={(row) => row.key} label={t("dash.balanceTitle")} />
   );
 }
 
-/** One row of the model ranking: the resolved name plus the numbers it is ranked by. */
-type RankRow = { key: string; model: string; row: RecordValue };
+function Breakdown({ models, profiles }: Pick<Snapshot, "models" | "profiles">) {
+  const t = useT();
+  const total = profiles.reduce((sum, row) => sum + (number(row.requests) ?? 0), 0);
+  const rows = [...models]
+    .sort((a, b) => (number(b.requests) ?? -1) - (number(a.requests) ?? -1))
+    .slice(0, 10)
+    .map((row, index) => ({ row, rank: index + 1 }));
+  const columns: TableColumn<(typeof rows)[number]>[] = [
+    {
+      id: "model",
+      header: t("dash.models"),
+      cell: ({ rank, row }) => (
+        <>
+          <span className={s.rank}>{rank}</span>
+          {row.model ? text(row.model) : t("dash.unknownModel")}
+        </>
+      ),
+    },
+    { id: "requests", header: t("dash.requests"), cell: ({ row }) => metric(row.requests) },
+    { id: "tokens", header: "Token", cell: ({ row }) => metric(row.total_tokens) },
+    { id: "credit", header: "Credit", cell: ({ row }) => metric(row.credit) },
+  ];
+  return (
+    <div className={s.breakdown}>
+      <section>
+        <h3>{t("dash.modelRank")}</h3>
+        {rows.length ? (
+          <Table
+            columns={columns}
+            rows={rows}
+            rowKey={(item) => String(item.rank)}
+            label={t("dash.modelRank")}
+          />
+        ) : (
+          <Empty title={t("dash.modelRankEmpty")} />
+        )}
+      </section>
+      <section>
+        <h3>
+          {t("dash.profileUsage")} · {t("dash.granularityByRequests")}
+        </h3>
+        {profiles.length ? (
+          profiles.map((profile, i) => {
+            const label = profileLabel(text(profile.profile));
+            return (
+              <div key={i} className={s.distribution}>
+                <strong>{label}</strong>
+                <span>{metric(profile.requests)}</span>
+                <progress
+                  max={total || 1}
+                  value={number(profile.requests) ?? 0}
+                  aria-label={`${label} ${t("dash.shareOfRequests")}`}
+                />
+              </div>
+            );
+          })
+        ) : (
+          <Empty title={t("dash.profileUsageEmpty")} />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function share(part: number | null, total: number | null) {
+  return part === null || total === null || total <= 0
+    ? "—"
+    : `${((part / total) * 100).toFixed(1)}%`;
+}
+
+function Tokens({ summary }: { summary: RecordValue }) {
+  const t = useT();
+  const total = number(summary.total_tokens);
+  const input = number(summary.input_tokens);
+  const output = number(summary.output_tokens);
+  const read = number(summary.cache_read_tokens);
+  const write = number(summary.cache_creation_tokens);
+  const cached = read === null && write === null ? null : (read ?? 0) + (write ?? 0);
+  return (
+    <dl className={s.tokens}>
+      <div>
+        <dt>{t("dash.kpi.inputTokens")}</dt>
+        <dd>{metric(input)}</dd>
+        <dd>{t("dash.shareOf", { pct: share(input, total) })}</dd>
+      </div>
+      <div>
+        <dt>{t("dash.kpi.outputTokens")}</dt>
+        <dd>{metric(output)}</dd>
+        <dd>{t("dash.shareOf", { pct: share(output, total) })}</dd>
+        <dd>{t("dash.reasoningSub", { value: metric(summary.reasoning_tokens) })}</dd>
+      </div>
+      <div>
+        <dt>{t("dash.kpi.cacheTokens")}</dt>
+        <dd>{metric(cached)}</dd>
+        <dd>{t("dash.cacheHitRate", { pct: share(read, input) })}</dd>
+        <dd>
+          {t("dash.cacheRead")} {metric(read)} · {t("dash.cacheWrite")} {metric(write)}
+        </dd>
+      </div>
+    </dl>
+  );
+}
+
+function Disclosure({
+  title,
+  overview,
+  children,
+  lazy = false,
+}: {
+  title: string;
+  overview?: ReactNode;
+  children: ReactNode;
+  lazy?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details
+      className={s.disclosure}
+      onToggle={lazy ? (e) => setOpen(e.currentTarget.open) : undefined}
+    >
+      <summary>
+        <strong>{title}</strong>
+        {overview && <span className={s.overview}>{overview}</span>}
+        <Icon name="chevron" size="sm" />
+      </summary>
+      {(!lazy || open) && <div className={s.detailsBody}>{children}</div>}
+    </details>
+  );
+}
+
+function Details({ data }: { data: Snapshot }) {
+  const t = useT();
+  const { summary, previous, range, series } = data;
+  const change = changePercent(number(summary.credit), number(previous?.credit));
+  return (
+    <section className={s.details}>
+      <Disclosure
+        title={t("dash.usageDetails")}
+        overview={
+          <>
+            {t("dash.kpi.totalTokens")} <strong>{metric(summary.total_tokens)}</strong>
+          </>
+        }
+      >
+        <Tokens summary={summary} />
+      </Disclosure>
+      <Disclosure
+        title={t("cost.title")}
+        overview={
+          <>
+            <span>{t("dash.kpi.credit")}</span>
+            <strong>{metric(summary.credit)}</strong>
+            <span>
+              {t("dash.vsPrevious", {
+                pct: change === null ? "—" : `${change >= 0 ? "+" : ""}${change.toFixed(1)}%`,
+              })}
+            </span>
+          </>
+        }
+      >
+        <p className={s.note}>{t("cost.hint")}</p>
+        <CostCards
+          summary={summary}
+          series={series}
+          range={range}
+          partial={range?.partial === true}
+        />
+      </Disclosure>
+      <Disclosure title={t("dash.breakdown")} lazy>
+        <Breakdown models={data.models ?? []} profiles={data.profiles ?? []} />
+      </Disclosure>
+      <Disclosure title={t("dash.balanceTitle")} lazy>
+        <p className={s.note}>{t("dash.balanceNote")}</p>
+        <OfficialCredits value={data.official_credits} />
+      </Disclosure>
+    </section>
+  );
+}
 
 function ConfigNotice({ notice, onDismiss }: { notice: RecordValue; onDismiss: () => void }) {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  const [copy, setCopy] = useState<"idle" | "copied" | "failed">("idle");
   const items = list(notice.items, t("dash.configNoticeTitle"));
   const keys = items.map((item) => text(item.key)).join("、");
   const command = text(notice.command);
   const count = number(notice.count) ?? items.length;
+  const copyCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopy("copied");
+    } catch {
+      setCopy("failed");
+    }
+  };
   return (
     <div className={s.notice} role="status">
       <Icon name="alert" size="sm" />
-      <div className={s.noticeBody}>
-        <strong>{t("dash.configNoticeTitle")}</strong>
-        <p>{t("dash.configNoticeBody", { count: String(count), keys })}</p>
-        <code className={s.noticeCommand}>{command}</code>
+      <details className={s.config}>
+        <summary>
+          <strong>{t("dash.configNoticeTitle")}</strong>
+          <span>{t("dash.configNoticeDetails", { count })}</span>
+          <Icon name="chevron" size="sm" />
+        </summary>
+        <p>{t("dash.configNoticeBody", { count, keys })}</p>
+        <code className={s.command}>{command}</code>
         <Cluster gap="2">
-          <Button
-            size="sm"
-            onClick={() => {
-              const clipboard = navigator.clipboard;
-              if (!clipboard) return;
-              void clipboard.writeText(command).then(
-                () => setCopied(true),
-                () => setCopied(false),
-              );
-            }}
-          >
-            {copied ? t("dash.configNoticeCopied") : t("dash.configNoticeCopy")}
+          <Button size="sm" onClick={() => void copyCommand()}>
+            {copy === "copied" ? t("dash.configNoticeCopied") : t("dash.configNoticeCopy")}
           </Button>
-          <Button size="sm" variant="ghost" onClick={onDismiss}>
-            {t("dash.configNoticeDismiss")}
-          </Button>
+          {copy === "failed" && <span>{t("dash.copyFailed")}</span>}
         </Cluster>
-      </div>
+      </details>
+      <Button size="sm" variant="ghost" onClick={onDismiss}>
+        {t("dash.configNoticeDismiss")}
+      </Button>
     </div>
   );
 }
@@ -240,9 +506,9 @@ function ConfigNoticeConfirm({
     >
       <div className={s.notice}>
         <Icon name="alert" size="sm" />
-        <div className={s.noticeBody}>
-          <strong>{t("dash.configNoticeConfirmStrong", { count: String(count) })}</strong>
-          <p>{t("dash.configNoticeConfirmBody", { count: String(count) })}</p>
+        <div>
+          <strong>{t("dash.configNoticeConfirmStrong", { count })}</strong>
+          <p>{t("dash.configNoticeConfirmBody", { count })}</p>
         </div>
       </div>
       <ErrorNotice message={error} />
@@ -250,26 +516,67 @@ function ConfigNoticeConfirm({
   );
 }
 
-export { Trend } from "../Trend";
+type Hourly = { rows: RecordValue[]; partial: boolean };
 
-/**
- * Hourly buckets for the trend's zoom-in granularity swap. Mounted only after
- * the user actually zooms in: the payload is ~1.35 MB, so prefetching it on
- * every range change wasted a full dashboard request for users who never zoom.
- * It also reuses this module's normalize(), so the swap reads the same shape.
- */
-function HourlyBuckets({
-  path,
-  onLoad,
-}: {
-  path: string;
-  onLoad: (rows: RecordValue[], partial: boolean) => void;
-}) {
-  const hourly = useResource(path, normalize);
+function normalizeHours(value: unknown): Hourly {
+  const d = object(value);
+  return {
+    rows: countedRows(d.series, t("dash.chart")),
+    partial: object(d.range ?? {}, t("dash.window")).partial === true,
+  };
+}
+
+// Mount this resource only after an explicit zoom. An hourly response can exceed 1 MB.
+function HourlyBuckets({ days, onLoad }: { days: string; onLoad: (data: Hourly) => void }) {
+  const t = useT();
+  const hourly = useResource(`/dashboard?days=${days}&granularity=hour`, normalizeHours);
   useEffect(() => {
-    if (hourly.data) onLoad(hourly.data.series, hourly.data.range.partial === true);
+    if (hourly.data) onLoad(hourly.data);
   }, [hourly.data, onLoad]);
-  return null;
+  if (hourly.loading)
+    return (
+      <p role="status" className={s.note}>
+        {t("dash.hourlyLoading")}
+      </p>
+    );
+  return (
+    <ErrorNotice
+      message={hourly.error ? t("dash.hourlyFailed", { message: hourly.error }) : null}
+      retry={{ label: t("common.retry"), onClick: hourly.reload }}
+    />
+  );
+}
+
+function Trends({ data, days }: { data: Snapshot; days: string }) {
+  const t = useT();
+  const grain = data.range?.granularity === "hour" ? "hour" : "day";
+  const [detail, setDetail] = useState<{ series: RecordValue[]; hourly?: Hourly } | null>(null);
+  const { series } = data;
+  const request = useCallback(() => setDetail({ series }), [series]);
+  const receive = useCallback((hourly: Hourly) => setDetail({ series, hourly }), [series]);
+  // Refreshes and range changes invalidate the zoom along with its hourly projection.
+  const wanted = detail?.series === series && grain !== "hour";
+  return (
+    <Panel
+      title={t("dash.chart")}
+      action={
+        <ConsoleLink className={s.link} href="/dashboard/usage">
+          {t("nav.trends")} <Icon name="arrow" size="sm" />
+        </ConsoleLink>
+      }
+    >
+      <UsageTrend
+        rows={series}
+        hourlyRows={wanted ? detail?.hourly?.rows : undefined}
+        hourlyPartial={wanted && detail?.hourly?.partial}
+        granularity={grain}
+        partial={data.range?.partial === true}
+        requests={number(data.summary.requests)}
+        onNeedHourly={grain === "day" && !wanted ? request : undefined}
+      />
+      {wanted && <HourlyBuckets days={days} onLoad={receive} />}
+    </Panel>
+  );
 }
 
 export function Dashboard() {
@@ -280,93 +587,57 @@ export function Dashboard() {
   const [noticeHidden, setNoticeHidden] = useState(false);
   const [confirmingNotice, setConfirmingNotice] = useState(false);
   const resource = useResource(`/dashboard?days=${days}&granularity=${granularity}`, normalize);
-  // Lazily fetched hourly series (see HourlyBuckets); null until the first zoom.
-  const [hourly, setHourly] = useState<{ rows: RecordValue[]; partial: boolean } | null>(null);
-  const [hourlyWanted, setHourlyWanted] = useState(false);
-  const [hourlyReload, setHourlyReload] = useState(0);
-  const loadHourly = useCallback(
-    (rows: RecordValue[], partial: boolean) => setHourly({ rows, partial }),
-    [],
-  );
   const d = resource.data;
-  const period = d?.range ?? {};
-  const actualGrain = period.granularity === "hour" ? "hour" : "day";
-  // When the server already answered with hourly buckets (auto + a one-day
-  // range, or an explicit granularity=hour) a second, identical request would
-  // download the same payload twice for the same chart.
-  const wantsHourly = hourlyWanted && actualGrain !== "hour";
-  const profiles = d?.profiles ?? [];
-  const profileTotal = profiles.reduce((sum, row) => sum + (number(row.requests) ?? 0), 0);
-  // The ranking table reads the ten busiest models of the window; the row key is the
-  // position, because two rules may report the same public name.
-  const rankRows: RankRow[] = [...(d?.models ?? [])]
-    .sort((a, b) => (number(b.requests) ?? -1) - (number(a.requests) ?? -1))
-    .slice(0, 10)
-    .map((row, index) => ({
-      key: String(index),
-      model: text(row.model) || t("dash.unknownModel"),
-      row,
-    }));
-  const rankColumns: TableColumn<RankRow>[] = [
-    {
-      id: "model",
-      header: t("dash.models"),
-      cell: (row) => (
-        <span className={s.modelCell}>
-          <span className={s.rank}>{String(Number(row.key) + 1).padStart(2, "0")}</span>
-          <strong>{row.model}</strong>
-        </span>
-      ),
-    },
-    { id: "requests", header: t("dash.requests"), cell: (row) => metric(row.row.requests) },
-    { id: "tokens", header: "Token", cell: (row) => metric(row.row.total_tokens) },
-    { id: "credit", header: "Credit", cell: (row) => metric(row.row.credit) },
-  ];
   return (
     <Page
+      className={s.page}
       title={t("dash.runtime")}
       actions={
-        <>
-          <Select
-            className={s.range}
-            label={t("dash.range")}
-            value={days}
-            onChange={(value) => setDays(value)}
-          >
+        <div className={s.filters}>
+          <Select label={t("dash.range")} value={days} onChange={setDays}>
             {["1", "7", "30", "90"].map((n) => (
               <option value={n} key={n}>
                 {t("dash.lastNDays", { n })}
               </option>
             ))}
           </Select>
-          <Select
-            className={s.range}
-            label={t("dash.granularity")}
-            value={granularity}
-            onChange={(value) => setGranularity(value)}
-          >
+          <Select label={t("dash.granularity")} value={granularity} onChange={setGranularity}>
             <option value="auto">{t("dash.granularityAuto")}</option>
             <option value="hour">{t("dash.granularityHour")}</option>
             <option value="day">{t("dash.granularityDay")}</option>
           </Select>
           <Button
             icon={<Icon name="refresh" size="sm" spin={resource.refreshing} />}
-            onClick={() => {
-              resource.reload();
-              // Refetch the lazy hourly series too, if it is in play.
-              setHourlyReload((v) => v + 1);
-            }}
+            aria-label={t("dash.refresh")}
+            title={t("dash.refresh")}
+            disabled={resource.refreshing}
+            onClick={resource.reload}
           >
-            {t("dash.refresh")}
+            <span className={s.refreshText}>{t("dash.refresh")}</span>
           </Button>
-        </>
+        </div>
       }
     >
-      {resource.loading && <Skeleton variant="card" label={t("common.loading")} />}
+      {resource.loading && (
+        <>
+          <Skeleton variant="card" label={t("common.loading")} />
+          <Skeleton variant="chart" label={t("dash.chart")} />
+        </>
+      )}
       <ErrorNotice
         message={resource.error}
         retry={{ label: t("common.retry"), onClick: resource.reload }}
       />
+      {!d && resource.error && (
+        <Cluster gap="4">
+          <ConsoleLink className={s.link} href={ACCOUNTS}>
+            {t("dash.manageAccounts")} <Icon name="arrow" size="sm" />
+          </ConsoleLink>
+          <ConsoleLink className={s.link} href="/dashboard/routing">
+            {t("dash.routes")} <Icon name="arrow" size="sm" />
+          </ConsoleLink>
+        </Cluster>
+      )}
       {d?.config_notice && !noticeHidden && (
         <ConfigNotice notice={d.config_notice} onDismiss={() => setConfirmingNotice(true)} />
       )}
@@ -384,100 +655,30 @@ export function Dashboard() {
       </DrawerPresence>
       {d && (
         <>
-          {(d.degraded === true || d.storage.degraded === true) && (
+          {(d.degraded || d.storage?.degraded === true) && (
             <div className={s.notice} role="alert">
+              <Icon name="alert" size="sm" />
               {t("dash.storageDegraded")}
             </div>
           )}
-          <KpiCards summary={d.summary} previous={d.previous} series={d.series} />
-          {/* Cost is a re-projection of this same payload — see insights.tsx for why
-              /admin/stats/summary is deliberately not called. */}
-          <Panel title={t("cost.title")} hint={t("cost.hint")}>
-            <CostCards
-              summary={d.summary}
-              series={d.series}
-              range={d.range}
-              partial={period.partial === true}
-            />
-          </Panel>
-          <Panel title={t("dash.usageTrend")} hint={t("dash.usageTrendHint")}>
-            {period.partial === true && (
-              <p className={s.note} role="status">
-                {t("dash.storagePartial")}
-              </p>
-            )}
-            <UsageTrend
-              rows={d.series}
-              hourlyRows={hourly?.rows}
-              hourlyPartial={hourly?.partial === true}
-              granularity={actualGrain}
-              partial={period.partial === true}
-              onNeedHourly={() => setHourlyWanted(true)}
-            />
-            {wantsHourly && (
-              <HourlyBuckets
-                key={hourlyReload}
-                path={`/dashboard?days=${days}&granularity=hour`}
-                onLoad={loadHourly}
-              />
-            )}
-          </Panel>
+          {d.summary && <KpiCards summary={d.summary} previous={d.previous} range={d.range} />}
           <div className={s.grid}>
-            <Panel title={t("dash.profileUsage")} hint={t("dash.granularityByRequests")}>
-              {profiles.length ? (
-                <div className={s.distribution}>
-                  {profiles.map((p, i) => {
-                    const count = number(p.requests);
-                    return (
-                      <div key={i} className={s.distributionRow}>
-                        <div className={s.distributionHead}>
-                          <strong>{profileLabel(text(p.profile))}</strong>
-                          <span>{metric(p.requests)}</span>
-                        </div>
-                        <progress
-                          max={profileTotal || 1}
-                          value={count ?? 0}
-                          aria-label={`${profileLabel(text(p.profile))} ${t("dash.shareOfRequests")}`}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <Empty title={t("dash.profileUsageEmpty")} />
-              )}
-            </Panel>
-            <Panel title={t("dash.modelRank")}>
-              {rankRows.length ? (
-                <Table
-                  columns={rankColumns}
-                  rows={rankRows}
-                  rowKey={(row) => row.key}
-                  label={t("dash.modelRank")}
-                  scroll
-                />
-              ) : (
-                <Empty title={t("dash.modelRankEmpty")} />
-              )}
-            </Panel>
-            <Panel title={t("dash.credentialHealth")}>
-              <Health data={d.health} />
-            </Panel>
-            <Panel title={t("dash.balanceTitle")}>
-              <p className={s.note}>{t("dash.balanceNote")}</p>
-              {d.official_credits !== undefined ? (
-                <OfficialCredits value={d.official_credits} />
-              ) : (
-                <p className={s.muted}>{t("dash.balanceEmpty")}</p>
-              )}
-            </Panel>
+            {d.summary && d.series ? (
+              <Trends data={d} days={days} />
+            ) : (
+              <Empty title={t("dash.missingTrend")} />
+            )}
+            <Accounts health={d.health} />
           </div>
-          <p className={s.updated}>
-            {t("dash.updatedAt")}{" "}
-            {typeof d.generated_at === "number"
-              ? format.dateTime(new Date(d.generated_at * 1000))
-              : text(d.generated_at)}{" "}
-          </p>
+          {d.summary && d.series && <Details data={d} />}
+          {d.generated_at != null && (
+            <p className={s.updated}>
+              {t("dash.updatedAt")}{" "}
+              {typeof d.generated_at === "number"
+                ? format.dateTime(new Date(d.generated_at * 1000))
+                : text(d.generated_at)}
+            </p>
+          )}
         </>
       )}
     </Page>

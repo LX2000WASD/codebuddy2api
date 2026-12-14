@@ -52,7 +52,7 @@ describe("OAuth enrollment completion", () => {
     });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByText("new.info")).toBeTruthy();
-    expect(screen.getByText("授权完成，凭证已添加。")).toBeTruthy();
+    expect(screen.getByText("授权完成，凭证已保存。")).toBeTruthy();
     expect(get.mock.calls.filter(([path]) => path === "/credentials")).toHaveLength(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(8000);
@@ -97,7 +97,7 @@ describe("OAuth enrollment completion", () => {
     fireEvent.click(screen.getByRole("button", { name: "添加凭证" }));
     await act(async () => resolve({ data: { done: true } }));
     expect(screen.getByRole("dialog")).toBeTruthy();
-    expect(screen.queryByText("授权完成，凭证已添加。")).toBeNull();
+    expect(screen.queryByText("授权完成，凭证已保存。")).toBeNull();
     expect(get.mock.calls.filter(([path]) => path === "/credentials")).toHaveLength(1);
   });
 });

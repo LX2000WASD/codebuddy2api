@@ -4,12 +4,12 @@ import {
   compact,
   metric,
   number,
-  rememberSnapshot,
+  releaseShared,
   sharedSnapshot,
   useResource,
   type RecordValue,
 } from "./api";
-import { fusionGet, useFusionResource } from "./fusion/client";
+import { fusionGet, fusionSnapshotKey, useFusionResource } from "./fusion/client";
 import { t, useT } from "./i18n";
 import { Badge, type BadgeTone } from "./ui";
 import s from "./insights.module.scss";
@@ -439,51 +439,47 @@ export function useModelSparklines(
     let cancelled = false;
     // Seed from the snapshot layer first: a remount inside the TTL paints
     // immediately instead of flashing a loading state.
-    const pending: string[] = [];
-    const seeded = new Map<string, SparklineEntry>();
+    const pending: { key: string; path: string; params: URLSearchParams }[] = [];
+    const entries = new Map<string, SparklineEntry>();
     for (const key of wanted) {
-      const cached = sharedSnapshot(sparklineKey(key, days));
-      if (cached) seeded.set(key, { rows: normalizeSparkline(cached.data), loading: false });
-      else pending.push(key);
+      if (entries.has(key)) continue;
+      const params = sparklineParams(key, days);
+      const path = fusionSnapshotKey(SPARKLINE_PATH, params);
+      const cached = sharedSnapshot(path);
+      entries.set(key, { rows: cached ? normalizeSparkline(cached.data) : null, loading: !cached });
+      if (!cached) pending.push({ key, path, params });
     }
-    setState({
-      signature,
-      entries: new Map(
-        wanted.map((key) => [key, seeded.get(key) ?? { rows: null, loading: true }]),
-      ),
-    });
+    setState({ signature, entries });
+    if (!pending.length) return;
     let cursor = 0;
     // fusionGet, not api.get: the fusion seam is what decides between the mock
     // fixtures (vitest, the e2e dev server) and the live /admin endpoints. Calling
     // axios directly here would silently bypass that seam, so a dev/e2e run would
     // get a 404 from the dev server while production worked — the exact
     // "green locally, broken in the browser" split this project has been bitten by.
-    const load = async (key: string) => {
-      const path = sparklineKey(key, days);
-      return acquireShared(path, (signal) =>
-        fusionGet(sparklinePath(key, days), sparklineParams(key, days), { signal }).then((data) => {
-          rememberSnapshot(path, data);
-          return data;
-        }),
-      );
-    };
+    const active = new Map<string, Promise<unknown>>();
     const worker = async () => {
       while (!cancelled && cursor < pending.length) {
-        const key = pending[cursor];
+        const { key, path, params } = pending[cursor];
         cursor += 1;
-        let entry: SparklineEntry = { rows: null, loading: false };
+        const request = acquireShared(path, (signal) =>
+          fusionGet(SPARKLINE_PATH, params, { signal }),
+        );
+        active.set(path, request);
+        let rows: RecordValue[] | null = null;
         try {
-          entry = { rows: normalizeSparkline(await load(key)), loading: false };
+          const raw = await request;
+          if (!cancelled) rows = normalizeSparkline(raw);
         } catch {
-          // A failed sparkline is not a page error: the aggregate badge above it
-          // already reports the model health, so the trend just stays absent.
-          entry = { rows: null, loading: false };
+          // A failed sparkline leaves the trend absent, not a page error.
+        } finally {
+          active.delete(path);
         }
         if (cancelled) return;
         setState((previous) =>
           previous.signature !== signature
             ? previous
-            : { signature, entries: new Map(previous.entries).set(key, entry) },
+            : { signature, entries: new Map(previous.entries).set(key, { rows, loading: false }) },
         );
       }
     };
@@ -492,6 +488,7 @@ export function useModelSparklines(
     );
     return () => {
       cancelled = true;
+      for (const [path, request] of active) releaseShared(path, request);
     };
   }, [signature, days, reloadToken]);
   return state.signature === signature ? state.entries : new Map();
@@ -506,21 +503,7 @@ function sparklineParams(key: string, days: number): URLSearchParams {
   });
 }
 
-/** Path as the fusion seam expects it: documented prefix, no query string. */
-function sparklinePath(key: string, days: number): string {
-  return "/admin/stats/series?" + sparklineParams(key, days).toString();
-}
-
-/**
- * Snapshot key for one sparkline.
- *
- * Deliberately identical to the fusion client's own key format so a sparkline and
- * a Trends request for the same model share one snapshot instead of racing each
- * other with two entries for the same payload.
- */
-function sparklineKey(key: string, days: number): string {
-  return "/admin/stats/series?" + sparklineParams(key, days).toString();
-}
+const SPARKLINE_PATH = "/admin/stats/series";
 
 function normalizeSparkline(value: unknown): RecordValue[] {
   const data = (value ?? {}) as RecordValue;

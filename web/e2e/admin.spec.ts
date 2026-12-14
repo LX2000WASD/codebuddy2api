@@ -114,7 +114,14 @@ async function mockAPI(page: Page, authenticated = true) {
       expect(req.headers()["x-csrf-token"]).toBe("mock-csrf");
     if (path === "/admin/dashboard")
       return send({
-        summary: { requests: 126, success_rate: 0.98, total_tokens: 45678, credit: 0 },
+        summary: {
+          requests: 126,
+          success: 124,
+          error: 2,
+          success_rate: 124 / 126,
+          total_tokens: 45678,
+          credit: 0,
+        },
         series: [1, 2, 3, 4, 5, 6, 7].map((day) => ({
           date: `2026-09-0${day}`,
           requests: day * 6,
@@ -138,7 +145,7 @@ async function mockAPI(page: Page, authenticated = true) {
         },
         official_credits: { "mock-account.info": { credits: { remaining: 250 } } },
         generated_at: 1789200000,
-        range: { days: 7 },
+        range: { days: 7, start: 1788652800, end: 1789200000.75, granularity: "day" },
       });
     if (path === "/admin/models") return send({ revision: 1, models: [model] });
     if (path.endsWith("/preview"))
@@ -197,6 +204,24 @@ async function mockAPI(page: Page, authenticated = true) {
   });
   return { calls, getPolls: () => polls };
 }
+test("Escape cancels a rate probe without discarding the model draft", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const mock = await mockAPI(page);
+  await page.goto("/dashboard/routing");
+  await page.getByRole("button", { name: "编辑规则" }).click();
+  const alias = page.getByLabel("对外 ID");
+  await alias.fill("unsaved-alias");
+  const probe = page.getByRole("button", { name: "一键探测倍率" });
+  await probe.click();
+  await expect(page.getByRole("button", { name: "开始探测" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(alias).toHaveValue("unsaved-alias");
+  await expect(probe).toBeFocused();
+  expect(mock.calls.filter((call) => call.method === "POST")).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("isolated dashboard, deep routes, model conflict and schema settings", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -205,9 +230,10 @@ test("isolated dashboard, deep routes, model conflict and schema settings", asyn
   await expect(page.getByRole("heading", { name: "运行概览" })).toBeVisible();
   await expect(page.getByText("45,678", { exact: true }).first()).toBeVisible();
   await page.screenshot({ path: "test-results/dashboard-desktop.png", fullPage: true });
-  // Navigation is consolidated into five task areas; "模型路由" is the first section
-  // of "路由与账号" now. The legacy /dashboard/models URL still redirects here.
-  await page.getByRole("link", { name: "路由与账号" }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "模型路由" })
+    .click();
   await page.getByRole("button", { name: "编辑规则" }).click();
   await page.getByLabel("对外 ID").fill("my-alias");
   await page.getByRole("button", { name: "预览候选路由" }).click();
@@ -217,7 +243,10 @@ test("isolated dashboard, deep routes, model conflict and schema settings", asyn
   await page.screenshot({ path: "test-results/model-drawer.png", fullPage: true });
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("link", { name: "系统" }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "系统设置" })
+    .click();
   // Settings are grouped by domain now, not by "who locked it". A locked row must still
   // be visible and must say *why* it cannot be edited — and which variable to edit.
   await page.getByRole("tab", { name: /请求与协议/ }).click();
@@ -251,15 +280,14 @@ test("credential OAuth terminates, upload/export and safe-name deletion are wire
 }) => {
   const mock = await mockAPI(page);
   await page.goto("/dashboard/credentials");
-  await expect(page.getByText("认证正常")).toBeVisible();
+  await expect(page.getByText("模型冷却", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "添加凭证" }).click();
   await page.getByRole("button", { name: "发起 OAuth 授权" }).click();
   await expect(page.getByRole("link", { name: /打开官方授权页面/ })).toBeVisible();
-  await expect(page.getByText("授权完成，凭证已添加。")).toBeVisible({ timeout: 8000 });
+  await expect(page.getByText("授权完成，凭证已保存。")).toBeVisible({ timeout: 8000 });
   await page.waitForTimeout(4500);
   expect(mock.getPolls()).toBe(1);
   await page.keyboard.press("Escape");
-  await page.getByRole("button", { name: "批量操作" }).click();
   await page.getByRole("button", { name: "导入文件" }).click();
   await page.getByLabel("选择 .info 或 ZIP").setInputFiles({
     name: "import.info",
@@ -288,7 +316,11 @@ test("credential OAuth terminates, upload/export and safe-name deletion are wire
   const unicodeDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "我理解明文风险，下载已选凭证" }).click();
   expect((await unicodeDownload).suggestedFilename()).toBe(unicodeFilename);
-  await page.getByRole("button", { name: "删除", exact: true }).click();
+  await page.getByRole("button", { name: /^更多/ }).click();
+  await page
+    .getByRole("group", { name: /^更多 / })
+    .getByRole("button", { name: "删除", exact: true })
+    .click();
   await page.getByRole("button", { name: "确认删除凭证" }).click();
   await expect
     .poll(() =>
@@ -305,7 +337,11 @@ test("deleting a bound credential confirms the automatic unbind", async ({ page 
     return route.fulfill({ json: { credentials: [{ ...credential, bindings: ["mock-model"] }] } });
   });
   await page.goto("/dashboard/credentials");
-  await page.getByRole("button", { name: "删除", exact: true }).click();
+  await page.getByRole("button", { name: /^更多/ }).click();
+  await page
+    .getByRole("group", { name: /^更多 / })
+    .getByRole("button", { name: "删除", exact: true })
+    .click();
   await expect(page.getByText("该凭证仍被模型规则引用：mock-model。")).toBeVisible();
   await expect(page.getByText("确认后将自动解除这些绑定，规则回退为自动选择账号。")).toBeVisible();
   await page.getByRole("button", { name: "解除绑定并删除凭证" }).click();
@@ -343,6 +379,28 @@ test("international OAuth choices send distinct sites and show the selected offi
     await expect(select).toBeEnabled();
   }
 });
+test("overview failure drill-down keeps the exact server window across refresh", async ({
+  page,
+}) => {
+  const mock = await mockAPI(page);
+  await page.goto("/dashboard");
+  await page.getByRole("link", { name: "查看失败请求" }).click();
+  const matches = () =>
+    mock.calls.filter(({ path }) => {
+      const url = new URL(path, page.url());
+      return (
+        url.pathname === "/admin/logs" &&
+        url.searchParams.get("status") === "error" &&
+        url.searchParams.get("since") === "1788652800" &&
+        url.searchParams.get("until") === "1789200000.75"
+      );
+    }).length;
+  await expect.poll(matches).toBe(1);
+  await page.reload();
+  await expect.poll(matches).toBe(2);
+  await expect(page.getByRole("button", { name: "查看详情" })).toBeVisible();
+});
+
 test("log tabs, cursor, details and guarded destructive clear", async ({ page }) => {
   const mock = await mockAPI(page);
   await page.goto("/dashboard/logs");
@@ -370,40 +428,44 @@ test("anonymous login never persists account credentials and API failure is not 
   page,
 }) => {
   await mockAPI(page, false);
-  await page.goto("/dashboard/settings");
+  await page.goto("/dashboard/settings?tab=account");
   await expect(page).toHaveURL(/\/dashboard\/login$/);
   await expect(page.getByText("不会在浏览器中保存 API key。", { exact: true })).toHaveCount(0);
   await expect(page.locator("p")).toHaveCount(0);
   await page.getByLabel("用户名", { exact: true }).fill("admin");
   await page.getByLabel("密码", { exact: true }).fill("mock-login-key");
   await page.getByRole("button", { name: "进入工作台" }).click();
-  await expect(page).toHaveURL(/\/dashboard$/);
+  await expect(page).toHaveURL(/\/dashboard\/system\?tab=account$/);
   expect(
     await page.evaluate(() => ({
       local: localStorage.length,
       session: sessionStorage.length,
       url: location.href,
     })),
-  ).toEqual({ local: 0, session: 0, url: "http://127.0.0.1:5174/dashboard" });
+  ).toEqual({ local: 0, session: 0, url: "http://127.0.0.1:5174/dashboard/system?tab=account" });
   await page.route("**/admin/dashboard?**", (route) =>
     route.fulfill({ status: 503, json: { error: { message: "隔离测试：存储不可用" } } }),
   );
-  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "主导航" })
+    .getByRole("link", { name: "概览" })
+    .click();
   await expect(page.getByRole("alert")).toContainText("隔离测试：存储不可用");
-  await expect(page.getByText("请求总量", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("请求数", { exact: true })).toHaveCount(0);
 });
 
-test("consolidated navigation keeps every retired URL working", async ({ page }) => {
+test("direct navigation keeps bookmarked URLs working", async ({ page }) => {
   const mock = await mockAPI(page);
-  // The five task areas are the navigation now. Every former top-level page is a
-  // section of one of them, and its old URL must redirect rather than 404 — a
-  // bookmark or an external link that suddenly breaks is the failure mode this
-  // test exists to catch.
   await page.goto("/dashboard");
   const nav = page.getByRole("navigation", { name: "主导航" });
-  await expect(nav.getByRole("link")).toHaveCount(5);
-  await expect(nav.getByText("运行")).toBeVisible();
-  await expect(nav.getByText("配置")).toBeVisible();
+  await expect(nav.getByRole("link", { name: "上游账号" })).toHaveAttribute(
+    "href",
+    "/dashboard/routing?section=credentials",
+  );
+  await expect(nav.getByRole("link", { name: "模型路由" })).toHaveAttribute(
+    "href",
+    "/dashboard/routing",
+  );
 
   const retired: [string, string][] = [
     ["/dashboard/models", "/dashboard/routing"],
@@ -423,7 +485,7 @@ test("consolidated navigation keeps every retired URL working", async ({ page })
     // does not mock, so this asserts on the URL and the shell, not on a clean page.
     await expect(page).toHaveURL(new RegExp(to.replace(/[?]/g, "\\?").replace(/\//g, "\\/") + "$"));
     await expect(page.getByRole("navigation", { name: "主导航" })).toBeVisible();
-    expect((await page.locator("#main").innerText()).length).toBeGreaterThan(0);
+    await expect(page.locator("#main h1")).toBeVisible();
   }
 
   // Sections are addressed in the query string, so the backend page whitelist stays
@@ -431,14 +493,37 @@ test("consolidated navigation keeps every retired URL working", async ({ page })
   await page.goto("/dashboard/system?section=storage");
   await page.reload();
   await expect(page).toHaveURL(/\/dashboard\/system\?section=storage$/);
-  const switcher = page.getByRole("navigation", { name: "系统分区" });
-  await expect(switcher.getByRole("button", { name: "存储管理" })).toHaveAttribute(
-    "aria-current",
-    "page",
-  );
-  await switcher.getByRole("button", { name: "告警中心" }).click();
+  await expect(nav.getByRole("link", { name: "存储管理" })).toHaveAttribute("aria-current", "page");
+  await nav.getByRole("link", { name: "告警中心" }).click();
   await expect(page).toHaveURL(/\/dashboard\/system\?section=alerts$/);
   expect(mock.calls.length).toBeGreaterThan(0);
+});
+
+test("the command palette contains focus and returns it to the request filter or drawer", async ({
+  page,
+}) => {
+  await mockAPI(page);
+  await page.goto("/dashboard/requests");
+  const filter = page.getByRole("textbox", { name: "筛选模型" });
+  await filter.press("Control+k");
+  const palette = page.getByRole("dialog", { name: "命令面板" });
+  await expect(palette.getByRole("combobox")).toBeFocused();
+  for (const key of ["Tab", "Tab", "Shift+Tab"]) {
+    await page.keyboard.press(key);
+    await expect(palette.locator(":focus")).toHaveCount(1);
+  }
+  await page.keyboard.press("Escape");
+  await expect(filter).toBeFocused();
+
+  await page.getByRole("button", { name: "查看详情" }).click();
+  const drawer = page.getByRole("dialog", { name: "日志详情与实际尝试" });
+  await expect(drawer).toBeVisible();
+  await page.keyboard.press("Meta+k");
+  await expect(palette.getByRole("combobox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(drawer.locator(":focus")).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
 });
 
 test("the command palette jumps and acts, not only jumps", async ({ page }) => {

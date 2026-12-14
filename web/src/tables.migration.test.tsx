@@ -78,7 +78,7 @@ function nameColumn(table: HTMLElement, column = 0) {
 }
 
 describe("credentials list migrated to DataTable", () => {
-  it("renders the same columns and row actions as before", () => {
+  it("keeps state next to the credential and destructive actions in the overflow menu", () => {
     mockCredentials([credential()]);
     vi.spyOn(api, "get").mockResolvedValue({ data: { items: [] } });
     render(<Credentials />);
@@ -88,21 +88,25 @@ describe("credentials list migrated to DataTable", () => {
     expect(headerLabels(table)).toEqual([
       "",
       "凭证 / 产品",
-      "目录与同步状态",
+      "账号状态",
       "官方余额 / 到期",
       "请求与用量",
-      "认证与启用",
       "操作",
     ]);
-    // Row actions survive: the detail drawer opener, the danger action and the
-    // two orthogonal switches (enabled + paused).
     expect(screen.getByRole("button", { name: "详情" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "启用状态 one.info" })).toHaveProperty(
+      "checked",
+      true,
+    );
+    expect(screen.getByRole("switch", { name: "暂停账号 one.info" })).toHaveProperty(
+      "checked",
+      false,
+    );
+    expect(screen.getByText("认证正常")).toBeTruthy();
+    expect(screen.queryByText("运行中")).toBeNull();
+    expect(screen.queryByRole("button", { name: "删除" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "更多 one.info" }));
     expect(screen.getByRole("button", { name: "删除" })).toBeTruthy();
-    expect(screen.getByRole("switch", { name: "启用状态 one.info" })).toBeTruthy();
-    expect(screen.getByRole("switch", { name: "暂停账号 one.info" })).toBeTruthy();
-    // The optimistic overlay still feeds the row renderer.
-    expect(screen.getByText("已启用")).toBeTruthy();
-    expect(screen.getByText("运行中")).toBeTruthy();
   });
 
   it("sorts the whole result set, not just the visible page", () => {

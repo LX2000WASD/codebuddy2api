@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { metric, number, type RecordValue } from "./api";
 import { useT } from "./i18n";
 import { Badge } from "./ui";
+import { Fields, webToolLabel } from "./values";
 import s from "./traceView.module.scss";
 
 /**
@@ -67,7 +68,7 @@ const STAGES: Record<string, StageMeta> = {
  */
 function toneFor(stage: string, statusCode: number | null): TraceTone {
   if (stage === "upstream_http" && statusCode !== null && statusCode >= 400) return "failed";
-  return STAGES[stage]?.tone ?? "normal";
+  return Object.hasOwn(STAGES, stage) ? STAGES[stage].tone : "normal";
 }
 
 export type TraceStep = {
@@ -126,13 +127,14 @@ export function deriveTrace(attempts: RecordValue[], requestMs?: unknown): Trace
       key: `${index}:${stage}`,
       ordinal: index + 1,
       stage,
-      tone: toneFor(stage, statusCode),
+      tone:
+        stage === "server_tool" && raw.outcome === "error" ? "failed" : toneFor(stage, statusCode),
       durationMs: duration,
       // A stage that reports no duration is metadata, not time: it keeps the running
       // total instead of adding a fake zero-length slice to the bar chart.
       cumulativeMs: knownMs,
       statusCode,
-      errorCode: label(raw, "error_code") ?? label(raw, "code"),
+      errorCode: label(raw, "error_code") ?? label(raw, "code") ?? label(raw, "upstream_code"),
       retryAfter: number(raw.retry_after),
       attemptIndex: number(raw.attempt_index),
       attempt: number(raw.attempt),
@@ -149,7 +151,7 @@ export function deriveTrace(attempts: RecordValue[], requestMs?: unknown): Trace
   // stages is time spent outside the upstream trail, and scaling by the sum would hide
   // exactly that. When the record has no total (cancelled mid-flight) the sum is all
   // the truth there is.
-  const totalMs = reported !== null && reported > 0 ? reported : knownMs;
+  const totalMs = reported ?? knownMs;
   return { steps, knownMs, totalMs, scaleMs: Math.max(totalMs, knownMs, 1), dropped };
 }
 
@@ -161,6 +163,7 @@ function statusTone(code: number): "good" | "bad" | "warn" {
 
 function CopyId({ value, label: ariaLabel }: { value: string; label: string }) {
   const t = useT();
+  const id = useId();
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
   const copy = () => {
     // Clipboard access is denied in insecure contexts and absent in jsdom: report the
@@ -173,29 +176,30 @@ function CopyId({ value, label: ariaLabel }: { value: string; label: string }) {
     void pending.then(() => setState("copied")).catch(() => setState("failed"));
   };
   return (
-    <button type="button" className={s.copy} onClick={copy} title={value} aria-label={ariaLabel}>
-      <code>{value}</code>{" "}
-      {state === "copied"
-        ? t("logs.trace.copied")
-        : state === "failed"
-          ? t("logs.trace.copyFailed")
-          : t("logs.trace.copy")}
+    <button
+      type="button"
+      className={s.copy}
+      onClick={copy}
+      aria-label={ariaLabel}
+      aria-describedby={id}
+    >
+      <code id={id}>{value}</code>
+      <span aria-live="polite">
+        {state === "copied"
+          ? t("logs.trace.copied")
+          : state === "failed"
+            ? t("logs.trace.copyFailed")
+            : t("logs.trace.copy")}
+      </span>
     </button>
   );
 }
 
 function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
   const t = useT();
-  const meta = STAGES[step.stage];
-  const classes = [
-    s.traceStep,
-    step.tone === "failed" ? s.traceStepFailed : "",
-    step.tone === "warn" ? s.traceStepWarn : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-  const width =
-    step.durationMs === null ? 0 : Math.min(100, Math.max(0, (step.durationMs / scaleMs) * 100));
+  const meta = Object.hasOwn(STAGES, step.stage) ? STAGES[step.stage] : null;
+  const tool = webToolLabel(step.raw.model);
+  const [expanded, setExpanded] = useState(false);
   const parts: string[] = [];
   if (step.attemptIndex !== null) parts.push(t("logs.trace.dial", { n: step.attemptIndex }));
   if (step.attempt !== null)
@@ -205,43 +209,60 @@ function TraceRow({ step, scaleMs }: { step: TraceStep; scaleMs: number }) {
         : t("logs.trace.retryOf", { n: step.attempt, max: step.maxAttempts }),
     );
   const route = [step.profile, step.upstreamModel, step.credential].filter(Boolean).join(" · ");
-  const cumulative = t("logs.trace.cumulative", { ms: metric(step.cumulativeMs) });
   return (
-    <li className={classes} data-trace-stage={step.stage || "unknown"} data-trace-tone={step.tone}>
+    <li
+      className={s.traceStep}
+      data-trace-stage={step.stage || "unknown"}
+      data-trace-tone={step.tone}
+    >
       <span className={s.traceOrdinal}>{step.ordinal}</span>
       <div className={s.traceBody}>
         <div className={s.traceLabel}>
-          <span className={s.traceStage}>
+          <strong className={s.traceStage} title={meta ? step.stage : undefined}>
             {meta ? t(meta.label) : step.stage || t("logs.trace.stageUnknown")}
-          </span>
+          </strong>
+          {tool && <span title={String(step.raw.model)}>{t(tool)}</span>}
           {step.statusCode !== null && (
-            <Badge tone={statusTone(step.statusCode)}>{step.statusCode}</Badge>
+            <Badge tone={statusTone(step.statusCode)}>HTTP {step.statusCode}</Badge>
           )}
-          {/* Only a failing stage's code is an error. Informational stages carry a
-              code too (failover_recovered, observer), and painting those red would
-              report a recovery as a failure. */}
           {step.errorCode !== null && (
             <Badge tone={step.tone === "failed" ? "bad" : "neutral"}>{step.errorCode}</Badge>
           )}
           {step.retryAfter !== null && (
             <Badge tone="warn">{t("logs.trace.retryAfter", { n: step.retryAfter })}</Badge>
           )}
-          {parts.length > 0 && <span className={s.traceMeta}>{parts.join(" · ")}</span>}
-          {step.upstreamRequestId !== null && (
-            <CopyId value={step.upstreamRequestId} label={t("logs.trace.copyRequestId")} />
+          {step.stage === "server_tool" && step.raw.outcome === "error" && (
+            <Badge tone="bad">{t("logs.outcome.error")}</Badge>
           )}
+          <span className={s.traceDuration}>
+            {step.durationMs === null
+              ? t("logs.trace.unmeasured")
+              : `${metric(step.durationMs)} ms`}
+          </span>
         </div>
-        <div className={s.traceBar}>
-          <span style={{ width: `${width}%` }} />
-        </div>
-        <div className={s.traceMeta}>
-          {route && <span title={route}>{route} · </span>}
-          {cumulative}
-        </div>
+        {step.durationMs !== null && (
+          <div className={s.traceBar} aria-hidden="true">
+            <span style={{ width: `${(step.durationMs / scaleMs) * 100}%` }} />
+          </div>
+        )}
+        {route && <div className={s.route}>{route}</div>}
+        {step.tone === "failed" && typeof step.raw.upstream_msg === "string" && (
+          <div className={s.message}>{step.raw.upstream_msg}</div>
+        )}
+        {step.upstreamRequestId !== null && (
+          <CopyId value={step.upstreamRequestId} label={t("logs.trace.copyRequestId")} />
+        )}
+        <details className={s.fields} onToggle={(event) => setExpanded(event.currentTarget.open)}>
+          <summary>
+            {t("logs.attemptN", { n: step.ordinal })}
+            {parts.length > 0 && <span> · {parts.join(" · ")}</span>}
+            {(step.durationMs !== null || step.cumulativeMs > 0) && (
+              <span> · {t("logs.trace.cumulative", { ms: metric(step.cumulativeMs) })}</span>
+            )}
+          </summary>
+          {expanded && <Fields data={step.raw} />}
+        </details>
       </div>
-      <span className={s.traceDuration}>
-        {step.durationMs === null ? t("logs.trace.noDuration") : `${metric(step.durationMs)} ms`}
-      </span>
     </li>
   );
 }
@@ -260,27 +281,34 @@ export function RequestTrace({
 }) {
   const t = useT();
   const trace = useMemo(() => deriveTrace(attempts, requestMs), [attempts, requestMs]);
-  if (!trace.steps.length) return <p>{t("logs.noAttempts")}</p>;
+  const [rawOpen, setRawOpen] = useState(false);
+  if (!trace.steps.length) return <p className={s.traceMeta}>{t("logs.noAttempts")}</p>;
+  const timed = trace.steps.some((step) => step.durationMs !== null);
+  const summary = !timed
+    ? "logs.trace.stageCount"
+    : number(requestMs) === null
+      ? "logs.trace.recorded"
+      : "logs.trace.summary";
   return (
     <>
       <p className={s.traceMeta}>
-        {t("logs.trace.summary", {
+        {t(summary, {
           steps: trace.steps.length,
           total: metric(trace.totalMs),
           known: metric(trace.knownMs),
         })}
       </p>
+      {trace.dropped > 0 && (
+        <p className={s.truncated}>{t("logs.trace.dropped", { n: trace.dropped })}</p>
+      )}
       <ol className={s.traceTimeline} aria-label={t("logs.trace.timeline")}>
         {trace.steps.map((step) => (
           <TraceRow key={step.key} step={step} scaleMs={trace.scaleMs} />
         ))}
       </ol>
-      {trace.dropped > 0 && (
-        <p className={s.traceMeta}>{t("logs.trace.truncated", { n: trace.dropped })}</p>
-      )}
-      <details className={s.rawData}>
+      <details className={s.rawData} onToggle={(event) => setRawOpen(event.currentTarget.open)}>
         <summary>{t("logs.trace.raw")}</summary>
-        <pre>{JSON.stringify(attempts, null, 2)}</pre>
+        {rawOpen && <pre>{JSON.stringify(attempts, null, 2)}</pre>}
       </details>
     </>
   );

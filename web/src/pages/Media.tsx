@@ -26,6 +26,7 @@ import {
   ResourceState,
   Select,
   Stat,
+  StatGrid,
   Table,
   Toolbar,
   type TableColumn,
@@ -398,39 +399,33 @@ export function Media() {
   const [tab, setTab] = useState<"library" | "tasks">("library");
   const [kind, setKind] = useState("");
   const [taskStatus, setTaskStatus] = useState("");
-  const [assetCursors, setAssetCursors] = useState<string[]>([]);
-  const [taskCursors, setTaskCursors] = useState<string[]>([]);
+  const [cursors, setCursors] = useState<string[]>([]);
   const [preview, setPreview] = useState<RecordValue | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const summary = useResource("/media", normalizeMediaSummary);
-  const assetParams = new URLSearchParams({ limit: "24" });
-  if (kind) assetParams.set("kind", kind);
-  if (assetCursors.length) assetParams.set("cursor", assetCursors.at(-1)!);
-  const assets = useResource(`/media/assets?${assetParams.toString()}`, pageNormalize);
-  const taskParams = new URLSearchParams({ limit: "50" });
-  if (taskStatus) taskParams.set("status", taskStatus);
-  if (taskCursors.length) taskParams.set("cursor", taskCursors.at(-1)!);
-  const tasks = useResource(`/media/tasks?${taskParams.toString()}`, pageNormalize);
+  const library = tab === "library";
+  const params = new URLSearchParams({ limit: library ? "24" : "50" });
+  if (library && kind) params.set("kind", kind);
+  if (!library && taskStatus) params.set("status", taskStatus);
+  if (cursors.length) params.set("cursor", cursors.at(-1)!);
+  const page = useResource(`/media/${library ? "assets" : "tasks"}?${params}`, pageNormalize);
+  const nextCursor = page.data?.has_more && page.data.next_cursor;
   const data = summary.data;
   const configured = data?.configured === true;
   const reloadAll = () => {
     summary.reload();
-    if (tab === "library") assets.reload();
-    if (tab === "tasks") tasks.reload();
+    page.reload();
   };
 
-  // The two panels this bar switches between. Tabs, not a segmented control: the buttons
-  // change *which* panel is shown, which is what role="tab" means — and the selection is
-  // painted by the tab itself, so no block is ever drawn over a label (P1-1).
   const tabs = [
     { value: "library" as const, label: t("media.tab.library") },
     { value: "tasks" as const, label: t("media.tab.tasks") },
   ];
   const tabsRef = useRef<Array<HTMLButtonElement | null>>([]);
   const selectTab = (value: "library" | "tasks") => {
+    if (value === tab) return;
     setTab(value);
-    setAssetCursors([]);
-    setTaskCursors([]);
+    setCursors([]);
   };
   // Roving focus inside the tablist: one tab is in the tab order and the arrows move
   // between them, the convention every tablist in this console follows.
@@ -549,8 +544,7 @@ export function Media() {
                   void api
                     .post(`/media/tasks/${encodeURIComponent(text(row.task_id))}/refresh`)
                     .then(() => {
-                      tasks.reload();
-                      summary.reload();
+                      reloadAll();
                     })
                     .catch((err: unknown) =>
                       notify({
@@ -576,9 +570,11 @@ export function Media() {
       description={t("media.desc")}
       actions={
         <>
-          <Badge tone={configured ? "good" : "warn"}>
-            {configured ? t("media.baseConfigured") : t("media.baseMissing")}
-          </Badge>
+          {data && (
+            <Badge tone={configured ? "good" : "warn"}>
+              {configured ? t("media.baseConfigured") : t("media.baseMissing")}
+            </Badge>
+          )}
           <Button
             icon={<Icon name="refresh" size="sm" spin={summary.refreshing} />}
             onClick={reloadAll}
@@ -589,6 +585,7 @@ export function Media() {
         </>
       }
     >
+      <ResourceState {...summary} />
       {data && !configured && (
         <div className={s.banner} role="alert">
           <Icon name="alert" size="sm" />
@@ -603,7 +600,7 @@ export function Media() {
         </div>
       )}
       {data && (
-        <div className={s.stats}>
+        <StatGrid>
           <Stat
             label={t("media.kpi.usage")}
             value={`${bytes(data.usage.total_bytes)} / ${bytes(data.limit_bytes)}`}
@@ -630,7 +627,7 @@ export function Media() {
             })}
             tone={data.tasks.failed > 0 ? "warn" : "neutral"}
           />
-        </div>
+        </StatGrid>
       )}
 
       <div className={s.tabs} role="tablist" aria-label={t("media.title")}>
@@ -643,6 +640,7 @@ export function Media() {
             type="button"
             role="tab"
             id={`media-tab-${entry.value}`}
+            aria-controls="media-results"
             aria-selected={tab === entry.value}
             tabIndex={tab === entry.value ? 0 : -1}
             className={s.tab}
@@ -654,174 +652,149 @@ export function Media() {
         ))}
       </div>
 
-      {tab === "library" && (
-        <>
-          <Toolbar gap="2">
-            <span className={s.filter}>
-              <Select
-                aria-label={t("media.filter.kind")}
-                value={kind}
-                onChange={(value) => {
-                  setKind(value);
-                  setAssetCursors([]);
-                }}
-              >
-                <option value="">{t("media.filter.all")}</option>
-                <option value="image">{t("media.filter.images")}</option>
-                <option value="video">{t("media.filter.videos")}</option>
-              </Select>
-            </span>
-          </Toolbar>
-          <ResourceState {...assets} />
-          {assets.data &&
-            (assets.data.items.length ? (
-              <Grid min="sm">
-                {assets.data.items.map((item) => {
-                  const remaining = remainingLabel(item.expires_at, t);
-                  const isVideo = item.kind === "video";
-                  const model = text(item.model);
-                  return (
-                    <button
-                      key={text(item.id)}
-                      type="button"
-                      className={s.card}
-                      onClick={() => openAsset(item)}
-                      title={model}
-                    >
-                      <span className={s.thumb}>
-                        {isVideo ? (
-                          <Icon name="play" />
-                        ) : (
-                          <img
-                            src={`/admin/media/assets/${encodeURIComponent(text(item.id))}/content`}
-                            alt={`${t(isVideo ? "media.kind.video" : "media.kind.image")} ${model} ${remaining.text}`}
-                            loading="lazy"
-                            decoding="async"
-                          />
-                        )}
-                      </span>
-                      <span className={s.meta}>
-                        <strong className={s.model} title={model}>
-                          {model}
-                        </strong>
-                        <small className={s.metaLine}>
-                          <Badge>{t(isVideo ? "media.kind.video" : "media.kind.image")}</Badge>
-                          {bytes(number(item.size) ?? 0)}
-                        </small>
-                        <small
-                          className={s.metaLine}
-                          data-warn={remaining.warn ? "true" : undefined}
-                        >
-                          {t("media.remaining", { time: remaining.text })}
-                        </small>
-                      </span>
-                    </button>
-                  );
-                })}
-              </Grid>
-            ) : (
-              <Empty title={t("media.empty.library")}>{t("media.empty.libraryHint")}</Empty>
-            ))}
+      <div
+        role="tabpanel"
+        className={s.results}
+        id="media-results"
+        aria-labelledby={`media-tab-${tab}`}
+      >
+        {library ? (
+          <>
+            <Toolbar gap="2">
+              <span className={s.filter}>
+                <Select
+                  aria-label={t("media.filter.kind")}
+                  value={kind}
+                  onChange={(value) => {
+                    setKind(value);
+                    setCursors([]);
+                  }}
+                >
+                  <option value="">{t("media.filter.all")}</option>
+                  <option value="image">{t("media.filter.images")}</option>
+                  <option value="video">{t("media.filter.videos")}</option>
+                </Select>
+              </span>
+            </Toolbar>
+            <ResourceState {...page} />
+            {page.data &&
+              (page.data.items.length ? (
+                <Grid min="sm">
+                  {page.data.items.map((item) => {
+                    const remaining = remainingLabel(item.expires_at, t);
+                    const isVideo = item.kind === "video";
+                    const model = text(item.model);
+                    return (
+                      <button
+                        key={text(item.id)}
+                        type="button"
+                        className={s.card}
+                        onClick={() => openAsset(item)}
+                        title={model}
+                      >
+                        <span className={s.thumb}>
+                          {isVideo ? (
+                            <Icon name="play" />
+                          ) : (
+                            <img
+                              src={`/admin/media/assets/${encodeURIComponent(text(item.id))}/content`}
+                              alt={`${t(isVideo ? "media.kind.video" : "media.kind.image")} ${model} ${remaining.text}`}
+                              loading="lazy"
+                              decoding="async"
+                            />
+                          )}
+                        </span>
+                        <span className={s.meta}>
+                          <strong className={s.model} title={model}>
+                            {model}
+                          </strong>
+                          <small className={s.metaLine}>
+                            <Badge>{t(isVideo ? "media.kind.video" : "media.kind.image")}</Badge>
+                            {bytes(number(item.size) ?? 0)}
+                          </small>
+                          <small
+                            className={s.metaLine}
+                            data-warn={remaining.warn ? "true" : undefined}
+                          >
+                            {t("media.remaining", { time: remaining.text })}
+                          </small>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </Grid>
+              ) : (
+                <Empty title={t("media.empty.library")}>{t("media.empty.libraryHint")}</Empty>
+              ))}
+          </>
+        ) : (
+          <>
+            <Toolbar gap="2">
+              <span className={s.filter}>
+                <Select
+                  aria-label={t("media.tab.tasks")}
+                  value={taskStatus}
+                  onChange={(value) => {
+                    setTaskStatus(value);
+                    setCursors([]);
+                  }}
+                >
+                  <option value="">{t("media.filter.all")}</option>
+                  <option value="active">{t("media.filter.active")}</option>
+                  <option value="completed">{t("media.filter.completed")}</option>
+                  <option value="failed">{t("media.filter.failed")}</option>
+                </Select>
+              </span>
+            </Toolbar>
+            <ResourceState {...page} />
+            {page.data &&
+              (page.data.items.length ? (
+                <Table
+                  columns={taskColumns}
+                  rows={page.data.items}
+                  rowKey={(row) => text(row.task_id)}
+                  label={t("media.tab.tasks")}
+                />
+              ) : (
+                <Empty title={t("media.empty.tasks")} />
+              ))}
+          </>
+        )}
+        {(nextCursor || cursors.length > 0) && (
           <div className={s.pagination}>
-            <span className={s.pageLabel}>第 {assetCursors.length + 1} 页</span>
+            <span className={s.pageLabel}>{t("logs.page", { n: cursors.length + 1 })}</span>
             <Cluster gap="2">
               <Button
                 size="sm"
-                disabled={!assetCursors.length || assets.loading}
-                onClick={() => setAssetCursors((old) => old.slice(0, -1))}
+                disabled={!cursors.length || page.loading}
+                onClick={() => setCursors((old) => old.slice(0, -1))}
               >
                 {t("logs.prevPage")}
               </Button>
               <Button
                 size="sm"
-                disabled={!assets.data?.has_more || assets.loading}
+                disabled={!nextCursor || page.loading}
                 onClick={() => {
-                  if (assets.data?.next_cursor)
-                    setAssetCursors((old) => [...old, assets.data!.next_cursor!]);
+                  if (nextCursor) setCursors((old) => [...old, nextCursor]);
                 }}
               >
                 {t("logs.nextPage")}
               </Button>
             </Cluster>
           </div>
-        </>
-      )}
-
-      {tab === "tasks" && (
-        <>
-          <Toolbar gap="2">
-            <span className={s.filter}>
-              <Select
-                aria-label={t("media.tab.tasks")}
-                value={taskStatus}
-                onChange={(value) => {
-                  setTaskStatus(value);
-                  setTaskCursors([]);
-                }}
-              >
-                <option value="">{t("media.filter.all")}</option>
-                <option value="active">{t("media.filter.active")}</option>
-                <option value="completed">{t("media.filter.completed")}</option>
-                <option value="failed">{t("media.filter.failed")}</option>
-              </Select>
-            </span>
-          </Toolbar>
-          <ResourceState {...tasks} />
-          {tasks.data &&
-            (tasks.data.items.length ? (
-              <Table
-                columns={taskColumns}
-                rows={tasks.data.items}
-                rowKey={(row) => text(row.task_id)}
-                label={t("media.tab.tasks")}
-              />
-            ) : (
-              <Empty title={t("media.empty.tasks")} />
-            ))}
-          <div className={s.pagination}>
-            <span className={s.pageLabel}>第 {taskCursors.length + 1} 页</span>
-            <Cluster gap="2">
-              <Button
-                size="sm"
-                disabled={!taskCursors.length || tasks.loading}
-                onClick={() => setTaskCursors((old) => old.slice(0, -1))}
-              >
-                {t("logs.prevPage")}
-              </Button>
-              <Button
-                size="sm"
-                disabled={!tasks.data?.has_more || tasks.loading}
-                onClick={() => {
-                  if (tasks.data?.next_cursor)
-                    setTaskCursors((old) => [...old, tasks.data!.next_cursor!]);
-                }}
-              >
-                {t("logs.nextPage")}
-              </Button>
-            </Cluster>
-          </div>
-        </>
-      )}
+        )}
+      </div>
 
       {preview && (
         <AssetPreview
           item={preview}
           configured={configured}
           onClose={() => setPreview(null)}
-          onDeleted={() => {
-            assets.reload();
-            summary.reload();
-          }}
+          onDeleted={reloadAll}
         />
       )}
       {settingsOpen && (
-        <MediaSettingsDrawer
-          onClose={() => setSettingsOpen(false)}
-          onSaved={() => {
-            summary.reload();
-            assets.reload();
-          }}
-        />
+        <MediaSettingsDrawer onClose={() => setSettingsOpen(false)} onSaved={reloadAll} />
       )}
     </Page>
   );

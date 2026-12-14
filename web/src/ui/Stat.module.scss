@@ -1,12 +1,23 @@
-/* One metric card. Level 1 of the box budget: a surface + one border. The card is its own
-   container, so the value scales with the card width (not the viewport) when the row holds
-   four or five of them. */
+@use "../design/breakpoints.scss" as bp;
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@include bp.lg-down {
+  .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 .stat {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
-  padding: var(--space-5);
+  padding: clamp(var(--space-3), 1.4vw, var(--space-5));
   background: var(--surface);
   border: var(--hairline) solid var(--border);
   border-radius: var(--radius-card);
@@ -30,14 +41,9 @@
 }
 
 .icon {
-  display: grid;
+  display: inline-flex;
   flex: none;
-  place-items: center;
-  width: var(--control-h-sm);
-  height: var(--control-h-sm);
-  color: var(--accent-text-strong);
-  background: var(--accent-subtle);
-  border-radius: var(--radius-block);
+  color: var(--text-subtle);
 }
 
 /* Shrinks with the card (cqi), then wraps. Never ellipsis — see the note in Stat.tsx. */
@@ -45,7 +51,7 @@
   display: block;
   min-width: 0;
   color: var(--text);
-  font-size: clamp(var(--fs-20), 4.6cqi, var(--fs-28));
+  font-size: clamp(var(--fs-16), 9cqi, var(--fs-24));
   font-weight: var(--fw-strong);
   font-variant-numeric: tabular-nums;
   line-height: var(--lh-tight);

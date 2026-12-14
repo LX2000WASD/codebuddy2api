@@ -147,16 +147,14 @@ describe("collapsible navigation", () => {
     expect(screen.getByRole("button", { name: "展开侧栏" }).getAttribute("aria-expanded")).toBe(
       "false",
     );
-    // The ten former pages are sections of five task areas now; the sidebar links to
-    // the area, and /dashboard/models still redirects into the routing area.
-    expect(screen.getByRole("link", { name: "路由与账号" }).getAttribute("href")).toBe(
+    expect(screen.getByRole("link", { name: "模型路由" }).getAttribute("href")).toBe(
       "/dashboard/routing",
     );
     expect(localStorage.getItem("codebuddy.sidebar.collapsed")).toBe("true");
     first.unmount();
     mount();
     await waitFor(() => expect(screen.getByRole("button", { name: "展开侧栏" })).toBeTruthy());
-    expect(screen.getByRole("link", { name: "系统" }).getAttribute("href")).toBe(
+    expect(screen.getByRole("link", { name: "系统设置" }).getAttribute("href")).toBe(
       "/dashboard/system",
     );
   });
@@ -220,11 +218,11 @@ describe("narrow navigation drawer", () => {
     expect(document.querySelector('[data-nav="drawer"]')).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "打开导航" }));
     const drawer = await screen.findByRole("dialog", { name: "主导航" });
-    expect(within(drawer).getByRole("link", { name: "路由与账号" }).getAttribute("href")).toBe(
+    expect(within(drawer).getByRole("link", { name: "模型路由" }).getAttribute("href")).toBe(
       "/dashboard/routing",
     );
     // Picking a destination closes the sheet instead of leaving it over the new page.
-    fireEvent.click(within(drawer).getByRole("link", { name: "路由与账号" }));
+    fireEvent.click(within(drawer).getByRole("link", { name: "模型路由" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 

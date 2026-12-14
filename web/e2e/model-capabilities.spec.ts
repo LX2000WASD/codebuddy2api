@@ -113,23 +113,24 @@ for (const width of [1440, 375]) {
       return route.fulfill({ status: 404, json: { error: { message: "unknown fixture route" } } });
     });
     await page.goto("/dashboard/models");
-    await expect(page.getByText("能力预检：开启")).toBeVisible();
-    // Below 900px the catalog is a card list, not a column table: every column is shown
-    // as a dt/dd pair, so the capability value is present without touching the column
-    // menu (which only exists for the wide layout).
+    if (width < 900) {
+      await expect(page.getByRole("button", { name: "编辑规则" }).first()).toBeInViewport();
+      await expect(page.locator("table")).toHaveCount(0);
+      await expect(page.getByText("能力预检：开启")).toBeHidden();
+      await page.getByRole("button", { name: "工具与策略" }).click();
+    }
+    const policy = page.getByRole("region", { name: "全局路由策略" });
+    await expect(policy.getByText("能力预检：开启")).toBeVisible();
+    await expect(policy.getByText("切换后立即影响所有新请求。")).toBeVisible();
     const capability = page.getByText("图片因路由而异");
     const columnMenu = page.getByRole("button", { name: "列可见性" });
-    if (width < 900) {
-      await expect(page.locator("table")).toHaveCount(0);
-    } else {
-      await columnMenu.click();
-      await page.getByRole("checkbox", { name: "模型能力" }).uncheck();
-      await page.keyboard.press("Escape");
-      await expect(capability).toBeHidden();
-      await columnMenu.click();
-      await page.getByRole("checkbox", { name: "模型能力" }).check();
-      await page.keyboard.press("Escape");
-    }
+    await columnMenu.click();
+    await page.getByRole("checkbox", { name: "模型能力" }).uncheck();
+    await page.keyboard.press("Escape");
+    await expect(capability).toBeHidden();
+    await columnMenu.click();
+    await page.getByRole("checkbox", { name: "模型能力" }).check();
+    await page.keyboard.press("Escape");
     await expect(capability).toBeVisible();
     const trigger = page.getByRole("button", { name: "模型详情" });
     await trigger.click();

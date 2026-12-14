@@ -188,6 +188,11 @@
   overscroll-behavior: contain;
 }
 
+/* Panels clip their own overflow. Keep their natural height and scroll the body instead. */
+.body > * {
+  flex-shrink: 0;
+}
+
 .footer {
   display: flex;
   flex: none;

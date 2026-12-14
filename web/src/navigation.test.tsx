@@ -3,7 +3,6 @@ import { MemoryRouter, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { api, useSession } from "./api";
 import { AppRoutes } from "./App";
-import { areaForPath, navAreas, sectionFor, sectionTarget } from "./navigation";
 
 function Location() {
   const location = useLocation();
@@ -43,54 +42,12 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("navigation consolidation", () => {
-  it("exposes exactly five task areas, each with the sections it absorbed", () => {
-    expect(navAreas.map((area) => area.path)).toEqual([
-      "/dashboard",
-      "/dashboard/requests",
-      "/dashboard/usage",
-      "/dashboard/routing",
-      "/dashboard/system",
-    ]);
-    const absorbed = navAreas.flatMap((area) => area.sections.map((section) => section.key));
-    // Ten former pages must all still be reachable as a section — consolidation is
-    // navigation-only, so a missing key here would be a silently dropped feature.
-    expect(absorbed.sort()).toEqual(
-      [
-        "alerts",
-        "credentials",
-        "credits",
-        "diagnostics",
-        "models",
-        "overview",
-        "requests",
-        "settings",
-        "storage",
-        "trends",
-      ].sort(),
-    );
-  });
-
-  it("resolves the area for a path, preferring the longest match", () => {
-    expect(areaForPath("/dashboard")?.key).toBe("overview");
-    expect(areaForPath("/dashboard/routing")?.key).toBe("routing");
-    expect(areaForPath("/dashboard/routing/")?.key).toBe("routing");
-    expect(areaForPath("/dashboard/nowhere")).toBeUndefined();
-  });
-
-  it("falls back to the first section for an unknown or missing section value", () => {
-    const routing = navAreas.find((area) => area.key === "routing")!;
-    expect(sectionFor(routing, null).key).toBe("models");
-    expect(sectionFor(routing, "credentials").key).toBe("credentials");
-    expect(sectionFor(routing, "bogus").key).toBe("models");
-    // The first section is addressed by the bare area path so the common case has
-    // no query string to keep in sync with the backend page whitelist.
-    expect(sectionTarget(routing, "models")).toBe("/dashboard/routing");
-    expect(sectionTarget(routing, "credentials")).toBe("/dashboard/routing?section=credentials");
-  });
-
+describe("console destinations", () => {
   it.each([
     ["/dashboard/models", "/dashboard/routing"],
+    ["/dashboard/credentials?attention=1", "/dashboard/routing?section=credentials&attention=1"],
+    ["/dashboard/settings?tab=account", "/dashboard/system?tab=account"],
+    ["/dashboard/logs?status=error", "/dashboard/requests?status=error"],
     ["/dashboard/credentials", "/dashboard/routing?section=credentials"],
     ["/dashboard/logs", "/dashboard/requests"],
     ["/dashboard/trends", "/dashboard/usage"],
@@ -104,58 +61,67 @@ describe("navigation consolidation", () => {
     expect(screen.getByTestId("location").textContent).toBe(to);
   });
 
-  it("renders the section switcher only where an area holds more than one page", async () => {
-    // A single-section area must not grow a one-button switcher; the page itself may
-    // still render tabs of its own, so the query is scoped to the named landmark.
-    const single = mount("/dashboard/requests");
-    expect(screen.queryByRole("navigation", { name: "请求分区" })).toBeNull();
-    single.unmount();
-    mount("/dashboard/system");
-    const switcher = await screen.findByRole("navigation", { name: "系统分区" });
-    const buttons = Array.from(switcher.querySelectorAll("button"));
-    expect(buttons.map((button) => button.textContent)).toEqual([
-      "系统设置",
-      "存储管理",
-      "告警中心",
-      "诊断",
-    ]);
-    expect(buttons[0].getAttribute("aria-current")).toBe("page");
-    expect(buttons[1].getAttribute("aria-current")).toBeNull();
-  });
-
-  it("switches sections through the URL so the choice survives a reload", async () => {
-    mount("/dashboard/routing");
-    const switcher = await screen.findByRole("navigation", { name: "路由与账号分区" });
-    fireEvent.click(within(switcher).getByRole("button", { name: "凭证管理" }));
+  it("goes straight to accounts and highlights only the active destination on a shared path", async () => {
+    mount("/dashboard/routing?section=invalid");
+    const nav = within(screen.getByRole("navigation", { name: "主导航" }));
+    expect(nav.getByRole("link", { current: "page" }).textContent).toBe("模型路由");
+    fireEvent.click(nav.getByRole("link", { name: "上游账号" }));
     await waitFor(() =>
       expect(screen.getByTestId("location").textContent).toBe(
         "/dashboard/routing?section=credentials",
       ),
     );
-    // The breadcrumb follows the active section rather than staying on the area name.
-    expect(screen.getByText(/路由与账号 \/ 凭证管理/)).toBeTruthy();
-  });
-
-  it("keeps the area highlighted while one of its sections is open", async () => {
-    mount("/dashboard/routing?section=credentials");
-    const link = await screen.findByRole("link", { name: "路由与账号" });
-    expect(link.className).toMatch(/_active_/);
+    expect(nav.getByRole("link", { current: "page" }).textContent).toBe("上游账号");
+    expect(nav.getByRole("link", { name: "密钥管理" }).getAttribute("href")).toBe(
+      "/dashboard/keys",
+    );
+    expect(nav.getByRole("link", { name: "媒体生成" }).getAttribute("href")).toBe(
+      "/dashboard/media",
+    );
   });
 });
 
 describe("command palette", () => {
+  it.each([
+    ["Linux x86_64", "Ctrl+K"],
+    ["MacIntel", "⌘K"],
+  ])("shows the platform shortcut on %s", (platform, shortcut) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    mount("/dashboard");
+    expect(screen.getByRole("button", { name: "打开命令面板" }).textContent).toContain(shortcut);
+  });
+
+  it("dismisses from the results and restores the opener on Escape or native cancel", () => {
+    mount("/dashboard");
+    const trigger = screen.getByRole("button", { name: "打开命令面板" });
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "命令面板" });
+    const input = within(dialog).getByRole("combobox");
+    expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "告警" } });
+    fireEvent.keyDown(within(dialog).getByRole("listbox"), { key: "Escape" });
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.keyDown(trigger, { key: "k", ctrlKey: true });
+    const reopened = screen.getByRole("dialog", { name: "命令面板" });
+    expect(within(reopened).getByDisplayValue("")).toBe(document.activeElement);
+    fireEvent(reopened, new Event("cancel", { cancelable: true }));
+    expect(reopened.isConnected).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it("opens on Cmd+K, jumps to a page and closes", async () => {
     mount("/dashboard");
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const input = await screen.findByPlaceholderText("搜索页面或动作…");
     fireEvent.change(input, { target: { value: "告警" } });
-    const option = screen.getByRole("option", { name: /告警中心/ });
+    expect(screen.getByRole("option", { name: /告警中心/, selected: true })).toBeTruthy();
     fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() =>
       expect(screen.getByTestId("location").textContent).toBe("/dashboard/system?section=alerts"),
     );
     expect(screen.queryByPlaceholderText("搜索页面或动作…")).toBeNull();
-    void option;
   });
 
   it("runs actions, not only navigation", async () => {

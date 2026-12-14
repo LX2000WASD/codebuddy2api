@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, errorMessage, number, object, text } from "./api";
 import { Button, Cluster, Drawer, ErrorNotice, Field, Icon, Select } from "./ui";
-import { useT } from "./i18n";
+import { useT, type MessageKey } from "./i18n";
 import { useExiting } from "./presence";
 import s from "./OAuth.module.scss";
 
@@ -24,12 +24,26 @@ export function safeOAuthUrl(value: unknown): string {
     throw new Error("服务返回了不在官方白名单中的 OAuth 链接");
   return url.href;
 }
-export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
+export function OAuth({
+  recoveryProfile,
+  onClose,
+  onDone,
+}: {
+  recoveryProfile?: string;
+  onClose: () => void;
+  onDone: () => void;
+}) {
   const t = useT();
   const exiting = useExiting();
-  const [site, setSite] = useState("cn");
+  const [site, setSite] = useState(
+    recoveryProfile === "intl-cli"
+      ? "intl-codebuddy"
+      : recoveryProfile === "intl-work"
+        ? "intl"
+        : "cn",
+  );
   const [login, setLogin] = useState<{ id: string; url: string; until: number } | null>(null);
-  const [message, setMessage] = useState("选择站点后发起授权。");
+  const [message, setMessage] = useState<MessageKey>("oauth.choose");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const controller = useRef<AbortController | null>(null);
@@ -44,7 +58,7 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
     const poll = async () => {
       if (Date.now() > login.until) {
         setLogin(null);
-        setMessage("授权已过期，请重新发起。");
+        setMessage("oauth.expired");
         return;
       }
       // Keep this bounded flow active while the official authorization tab has focus.
@@ -69,7 +83,7 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
         if (!abort.signal.aborted) {
           setError(errorMessage(err));
           setLogin(null);
-          setMessage("请重新发起授权。");
+          setMessage("oauth.retry");
         }
       }
     };
@@ -82,38 +96,41 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
     };
   }, [login, onDone, exiting]);
   return (
-    <Drawer title="OAuth 添加凭证" closeLabel={t("common.closeDrawer")} onClose={onClose}>
-      <p className={s.note}>
-        仅在官方站点完成授权。入库成功后自动关闭此抽屉并刷新列表；官方标签页保持安全隔离，请在授权后手动关闭。
-      </p>
-      <Field label="登录站点">
+    <Drawer
+      title={t(recoveryProfile ? "cred.signInAgain" : "oauth.title")}
+      closeLabel={t("common.closeDrawer")}
+      onClose={onClose}
+    >
+      {recoveryProfile && <p className={s.note}>{t("oauth.sameAccount")}</p>}
+      <p className={s.note}>{t("oauth.instructions")}</p>
+      <Field label={t("oauth.site")}>
         <Select
-          label="登录站点"
+          label={t("oauth.site")}
           value={site}
           disabled={!!login || busy}
           onChange={(value) => setSite(value)}
         >
-          <option value="cn">中国大陆 · CN</option>
-          <option value="intl">国际 · WorkBuddy</option>
-          <option value="intl-codebuddy">国际 · CodeBuddy</option>
+          <option value="cn">{t("oauth.mainland")}</option>
+          <option value="intl">{t("models.product.intlWork")}</option>
+          <option value="intl-codebuddy">{t("models.product.intlCli")}</option>
         </Select>
       </Field>
       <ErrorNotice message={error} />
       <p className={s.status} role="status">
-        {message}
+        {t(message)}
       </p>
       {login ? (
         <Cluster>
           <a className={s.link} href={login.url} target="_blank" rel="noopener noreferrer">
-            打开官方授权页面 <Icon name="arrow" size="sm" />
+            {t("oauth.open")} <Icon name="arrow" size="sm" />
           </a>
           <Button
             onClick={() => {
               setLogin(null);
-              setMessage("已停止查询。");
+              setMessage("oauth.stopped");
             }}
           >
-            停止轮询
+            {t("oauth.stop")}
           </Button>
         </Cluster>
       ) : (
@@ -138,7 +155,7 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
                   url: safeOAuthUrl(data.verification_uri),
                   until: Date.now() + Math.min(seconds ?? 300, 600) * 1000,
                 });
-                setMessage("等待官方授权完成…");
+                setMessage("oauth.waiting");
               })
               .catch((err: unknown) => {
                 if (!request.signal.aborted) setError(errorMessage(err));
@@ -148,7 +165,7 @@ export function OAuth({ onClose, onDone }: { onClose: () => void; onDone: () => 
               });
           }}
         >
-          {busy ? "正在发起…" : "发起 OAuth 授权"}
+          {t(busy ? "oauth.starting" : "oauth.start")}
         </Button>
       )}
     </Drawer>

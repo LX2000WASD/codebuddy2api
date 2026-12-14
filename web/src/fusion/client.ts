@@ -14,7 +14,7 @@ import {
   acquireShared,
   api,
   errorMessage,
-  rememberSnapshot,
+  interruptedByWrite,
   releaseShared,
   sharedSnapshot,
 } from "../api";
@@ -141,6 +141,8 @@ export function useFusionResource<T>(
     error: string | null;
   }>({ data: null, loading: true, error: null });
   const [revision, setRevision] = useState(0);
+  const [interruption, setInterruption] = useState(0);
+  const lastRevision = useRef(revision);
   const query = params?.toString() ?? "";
   // The parser is pinned in a ref: callers pass an inline function, so depending on
   // it directly would refetch on every render. The ref keeps the effect deps exact
@@ -155,50 +157,48 @@ export function useFusionResource<T>(
       setState({ data: null, loading: false, error: null });
       return;
     }
-    const controller = new AbortController();
-    setState({ data: null, loading: true, error: null });
-    // Same snapshot layer as useResource, so Diagnostics and Models share one
-    // /admin/diagnostic fetch instead of each pulling it on mount. A reload
-    // (revision > 0) is a forced fetch and bypasses the TTL.
-    const snapshot = revision === 0 ? sharedSnapshot(key) : null;
-    let held = false;
-    const request = snapshot
-      ? Promise.resolve(snapshot.data)
-      : (() => {
-          held = true;
-          // The shared request owns its own AbortController (see acquireShared): the
-          // caller's controller only decides whether this component still wants the
-          // result, so a StrictMode remount re-joins instead of cancelling.
-          return acquireShared(key, (signal) =>
-            fusionGet(path, new URLSearchParams(query), { signal }).then((raw) => {
-              rememberSnapshot(key, raw);
-              return raw;
-            }),
-          );
-        })();
-    void request
-      .then((raw) => {
-        if (controller.signal.aborted) return;
-        try {
-          setState({ data: normalizeRef.current(raw), loading: false, error: null });
-        } catch (error) {
-          setState({
-            data: null,
-            loading: false,
-            error: error instanceof Error ? error.message : "响应格式不符合融合接口契约",
-          });
-        }
-      })
-      .catch((error: unknown) => {
-        // Only aborts are swallowed; real HTTP/network errors must surface.
-        if (controller.signal.aborted || error instanceof FusionAbortError) return;
-        setState({ data: null, loading: false, error: errorMessage(error) });
-      });
-    return () => {
-      controller.abort();
-      if (held) releaseShared(key);
+    const force = revision !== lastRevision.current;
+    lastRevision.current = revision;
+    const snapshot = force ? null : sharedSnapshot(key);
+    const apply = (raw: unknown) => {
+      try {
+        setState({ data: normalizeRef.current(raw), loading: false, error: null });
+      } catch (error) {
+        setState({
+          data: null,
+          loading: false,
+          error: error instanceof Error ? error.message : "响应格式不符合融合接口契约",
+        });
+      }
     };
-  }, [path, key, query, revision, enabled]);
+    if (snapshot) {
+      apply(snapshot.data);
+      return;
+    }
+    let active = true;
+    setState({ data: null, loading: true, error: null });
+    const request = acquireShared(key, (signal) =>
+      fusionGet(path, new URLSearchParams(query), { signal }),
+    );
+    void request.then(
+      (raw) => {
+        if (active) apply(raw);
+      },
+      (error: unknown) => {
+        if (!active) return;
+        if (interruptedByWrite(error)) {
+          setInterruption((value) => value + 1);
+          return;
+        }
+        const cancelled = error instanceof FusionAbortError || isAbort(error);
+        setState({ data: null, loading: false, error: cancelled ? null : errorMessage(error) });
+      },
+    );
+    return () => {
+      active = false;
+      releaseShared(key, request);
+    };
+  }, [path, key, query, revision, interruption, enabled]);
   const reload = useCallback(() => setRevision((value) => value + 1), []);
   return { ...state, reload };
 }

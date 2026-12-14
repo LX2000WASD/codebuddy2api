@@ -33,8 +33,8 @@ it("submits every parsed refresh token for the chosen endpoint", async () => {
     },
   } as never);
   render(<Credentials />);
-  fireEvent.click(screen.getByRole("button", { name: "批量操作" }));
   fireEvent.click(screen.getByRole("button", { name: "导入文件" }));
+  expect(screen.getByLabelText("选择 .info 或 ZIP")).toBeTruthy();
   fireEvent.click(screen.getByRole("tab", { name: "仅刷新令牌" }));
   choose(screen.getByRole("combobox", { name: "端点" }), "cn-cli");
   fireEvent.change(screen.getByLabelText("刷新令牌"), {
@@ -50,4 +50,6 @@ it("submits every parsed refresh token for the chosen endpoint", async () => {
   );
   expect(await screen.findByText("uid-1.info")).toBeTruthy();
   expect(screen.getByText("刷新令牌已失效或端点不匹配")).toBeTruthy();
+  expect(screen.getByLabelText("刷新令牌")).toHaveProperty("value", "");
+  expect(screen.getByRole("button", { name: "刷新并导入 0 条" })).toHaveProperty("disabled", true);
 });

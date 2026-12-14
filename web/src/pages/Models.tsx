@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   api,
@@ -19,7 +19,7 @@ import {
   type ModelRule,
   type RecordValue,
 } from "../api";
-import { RefreshIcon } from "../components";
+import { credentialHealthLabel, needsAttention } from "../credentialHealth";
 import { useFusionResource } from "../fusion/client";
 import { t, useT, type MessageKey } from "../i18n";
 import {
@@ -33,7 +33,7 @@ import {
   type ModelHealth,
   type SparklineEntry,
 } from "../insights";
-import { JobBanner, ProgressBanner, type Job } from "../jobs";
+import type { Job } from "../jobs";
 import css from "../models.module.scss";
 import {
   CapabilityChips,
@@ -62,11 +62,13 @@ import {
   type RateSource,
 } from "../modelRates";
 import { popoverHost, usePopover } from "../popover";
+import { useNarrowViewport } from "../shell/useNarrowViewport";
 import {
   Badge,
   Button,
   clearToasts,
   Cluster,
+  ConsoleLink,
   Dialog,
   Drawer,
   DrawerPresence,
@@ -74,11 +76,17 @@ import {
   ErrorNotice,
   Field,
   Input,
+  JobBanner,
+  nextSort,
   notify,
   Page,
   Panel,
+  ProgressBanner,
+  RefreshIcon,
+  SearchInput,
   Select,
   Skeleton,
+  sortRows,
   Stack,
   Switch,
   Table,
@@ -87,9 +95,8 @@ import {
   type TableColumn,
   type TableSort,
 } from "../ui";
-import { DataValue, profileLabel } from "../values";
+import { DataValue, profileLabel, profiles } from "../values";
 
-export const profiles = ["cn-cli", "cn-work", "intl-cli", "intl-work"];
 const mediaKindKeys: Record<string, MessageKey> = {
   image: "models.mediaKind.image",
   edit: "models.mediaKind.edit",
@@ -99,13 +106,12 @@ const validId = (id: string) => /^[A-Za-z0-9_.:/@-]{1,160}$/.test(id) && ![".", 
 export function validateRule(
   rule: ModelRule,
   models: ModelRule[],
-  translate: (key: string) => string = (key) => key,
+  translate: (key: string) => string = t,
 ): string | null {
-  if (!rule.public_id.trim()) return "对外 ID 不能为空";
-  if (rule.public_id !== rule.public_id.trim() || /\s/.test(rule.public_id))
-    return "对外 ID 不能包含空白字符";
-  if (!validId(rule.public_id)) return "对外 ID 只允许 1–160 位字母、数字及 _ . : / @ -";
-  if (!validId(rule.upstream_id ?? rule.id)) return "上游 ID 不能为空，且须为有效模型标识";
+  if (!rule.public_id.trim()) return translate("models.editor.publicRequired");
+  if (/\s/.test(rule.public_id)) return translate("models.editor.noWhitespace");
+  if (!validId(rule.public_id)) return translate("models.editor.invalidPublic");
+  if (!validId(rule.upstream_id ?? rule.id)) return translate("models.editor.invalidUpstream");
   if (rule.routes) {
     if (!rule.routes.length) return translate("models.routes.invalidEmpty");
     const routeIds = new Set<string>();
@@ -119,7 +125,7 @@ export function validateRule(
         hasWeight = true;
         if (!Number.isFinite(route.weight) || route.weight < 0 || route.weight > 1000)
           return translate("models.routes.invalidWeight");
-        if (route.weight > 0) hasPositive = true;
+        if (route.enabled && route.weight > 0) hasPositive = true;
       }
     }
     if (hasWeight && !hasPositive) return translate("models.routes.invalidPositive");
@@ -129,13 +135,15 @@ export function validateRule(
       (m) => m.id !== rule.id && (m.id === rule.public_id || m.public_id === rule.public_id),
     )
   )
-    return "对外 ID 与已有模型或别名冲突";
+    return translate("models.editor.conflict");
   if (rule.credential_ids.length && (rule.region || rule.profile))
-    return "指定账号与区域/产品范围只能选择一种";
-  if (rule.region && !["cn", "intl"].includes(rule.region)) return "区域无效";
-  if (rule.profile && !profiles.includes(rule.profile)) return "产品无效";
+    return translate("models.editor.exclusive");
+  if (rule.region && !["cn", "intl"].includes(rule.region))
+    return translate("models.editor.invalidRegion");
+  if (rule.profile && !profiles.includes(rule.profile))
+    return translate("models.editor.invalidProduct");
   if (rule.region && rule.profile && !rule.profile.startsWith(`${rule.region}-`))
-    return "区域与产品不匹配";
+    return translate("models.editor.mismatch");
   return null;
 }
 type Mode = "auto" | "accounts" | "region" | "legacy";
@@ -143,56 +151,68 @@ function bindingMode(rule: ModelRule): Mode {
   if (rule.credential_ids.length) return rule.region || rule.profile ? "legacy" : "accounts";
   return rule.region || rule.profile ? "region" : "auto";
 }
-/** What the route-boundary cell says on its one line. */
 function boundaryScope(model: ModelRule): string {
-  if (model.credential_ids.length) return `${model.credential_ids.length} 个指定账号`;
-  return model.region ? profileLabel(model.region) : "自动选择";
+  if (model.credential_ids.length)
+    return t("models.strict", { count: model.credential_ids.length });
+  const scope = model.profile || model.region;
+  return scope ? profileLabel(scope) : t("models.editor.auto");
 }
 type Preview = { candidates: RecordValue[]; excluded: RecordValue[] } & Pick<
   ModelRule,
   "capabilities" | "limits" | "metadata_by_profile"
 >;
 function RoutePreview({ preview }: { preview: Preview }) {
+  const result = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    result.current?.focus();
+    result.current?.scrollIntoView?.({ block: "start" });
+  }, [preview]);
+  const account = (row: RecordValue, allowed: boolean, index: number) => (
+    <div className={css.candidate} key={`${allowed}-${index}`}>
+      <div>
+        <strong>{typeof row.name === "string" ? row.name : t("models.untitled")}</strong>
+        <small className={css.muted}>
+          {typeof row.profile === "string" ? profileLabel(row.profile) : t("models.unknownProduct")}
+        </small>
+      </div>
+      <Badge tone={allowed ? "good" : "warn"}>
+        {allowed
+          ? t("models.editor.candidate")
+          : typeof row.reason === "string"
+            ? row.reason
+            : t("models.editor.unavailable")}
+      </Badge>
+    </div>
+  );
   return (
-    <Panel
-      title="路由预览"
-      hint={`${preview.candidates.length} 个候选 · ${preview.excluded.length} 个不可用`}
-    >
-      <Stack gap="2">
+    <div ref={result} tabIndex={-1} aria-label={t("models.editor.previewTitle")} role="region">
+      <Panel
+        title={t("models.editor.previewTitle")}
+        hint={t("models.editor.previewCounts", {
+          accepted: preview.candidates.length,
+          excluded: preview.excluded.length,
+        })}
+      >
         {!preview.candidates.length && (
-          <p className={css.note}>
-            当前没有可用候选。保存不会授权范围外的账号，也不会绕过账号目录。
-          </p>
+          <p className={css.note}>{t("models.editor.noCandidates")}</p>
         )}
-        {[
-          ...preview.candidates.map((row) => ({ row, allowed: true })),
-          ...preview.excluded.map((row) => ({ row, allowed: false })),
-        ].map(({ row, allowed }, i) => (
-          <div className={css.candidate} key={i}>
-            <div>
-              <strong>{typeof row.name === "string" ? row.name : "未命名账号"}</strong>
-              <small className={css.muted}>
-                {typeof row.profile === "string" ? profileLabel(row.profile) : "产品未知"}
-              </small>
-            </div>
-            <Badge tone={allowed ? "good" : "warn"}>
-              {allowed ? "候选" : typeof row.reason === "string" ? row.reason : "不可用"}
-            </Badge>
-          </div>
-        ))}
-      </Stack>
-    </Panel>
+        <div>
+          {preview.candidates.map((row, i) => account(row, true, i))}
+          {preview.excluded.map((row, i) => account(row, false, i))}
+        </div>
+      </Panel>
+    </div>
   );
 }
 
 /** How one rate reads: the two significant digits, and where the number came from. */
 function rateLabel(value: number, kind: RateSource): string {
   return kind === "measured"
-    ? `≈${formatEstimate(value)} · 实测计费`
+    ? t("models.rate.measured", { rate: formatEstimate(value) })
     : kind === "manual"
-      ? `${formatEstimate(value)} · 手填`
+      ? t("models.rate.manual", { rate: formatEstimate(value) })
       : value === 0
-        ? "限时免费 0x"
+        ? t("models.rate.free")
         : formatRate(value);
 }
 /** One model's rates per product, and the notes that explain where each came from. */
@@ -209,7 +229,8 @@ function rateEntries(model: ModelRule) {
   );
   return { details, perProfile, unpriced };
 }
-function RateCell({ model }: { model: ModelRule }) {
+const RateCell = memo(function RateCell({ model }: { model: ModelRule }) {
+  const t = useT();
   const rate = rateOf(model.credits);
   const { details, perProfile, unpriced } = rateEntries(model);
   // The headline rate comes from the cheapest product; its provenance decides the label.
@@ -219,13 +240,13 @@ function RateCell({ model }: { model: ModelRule }) {
     if (unpriced)
       return (
         <Badge tone="warn" title={measuredNote(unpriced[1])}>
-          实测计费 · 倍率待估
+          {t("models.rate.unpriced")}
         </Badge>
       );
     return (
-      <span className={css.cellLine}>
-        <DataValue value={model.credits} />
-        <small className={css.muted}>产品倍率未知</small>
+      <span className={css.muted}>
+        {model.credits != null && <DataValue value={model.credits} />}
+        {t("models.rate.unknown")}
       </span>
     );
   }
@@ -236,32 +257,98 @@ function RateCell({ model }: { model: ModelRule }) {
         source === "measured" && headline
           ? measuredNote(details[headline])
           : source === "manual"
-            ? "管理员手填倍率，路由与 /v1/models 以此为准"
+            ? t("models.rate.manualHint")
             : undefined
       }
     >
       {rateLabel(rate, source)}
     </Badge>
   );
-}
-/**
- * The per-product table the rate cell cannot show on one line: each product's own rate, its
- * provenance and the measured-billing note. Table clips the cell and hands the overflow to
- * its tooltip, so the numbers stay reachable without the column owning the row's height.
- */
-function rateTooltip(model: ModelRule): string | undefined {
-  const rate = rateOf(model.credits);
-  const { details, perProfile, unpriced } = rateEntries(model);
-  const lines = perProfile.map(([profile, price]) => {
-    const value = rateOf(price);
-    const kind = rateSource(details[profile]);
-    const note = kind === "measured" ? `（${measuredNote(details[profile])}）` : "";
-    return `${profileLabel(profile)} ${value === null ? "倍率未知" : rateLabel(value, kind)}${note}`;
-  });
-  if (unpriced && !lines.some((line) => line.startsWith(profileLabel(unpriced[0]))))
-    lines.push(`${profileLabel(unpriced[0])} 实测计费 · 倍率待估（${measuredNote(unpriced[1])}）`);
-  if (!lines.length) return rate === null ? "产品倍率未知" : undefined;
-  return lines.join(" · ");
+});
+
+/** The detail drawer keeps every product's effective price and provenance available on touch. */
+function RouteFacts({
+  model,
+  locks,
+  probe,
+}: {
+  model: ModelRule;
+  locks: ModelLock[];
+  probe?: OutputProbe;
+}) {
+  const { details, perProfile } = rateEntries(model);
+  const prices = new Map(perProfile);
+  const products = new Set([...prices.keys(), ...Object.keys(details)]);
+  const name = modelDisplayName(model);
+  return (
+    <section className={css.detailSection}>
+      <dl className={css.metadataFields}>
+        {name && (
+          <>
+            <dt>{t("models.meta.name")}</dt>
+            <dd>{name}</dd>
+          </>
+        )}
+        <dt>{t("models.editor.upstream")}</dt>
+        <dd>
+          {model.upstream_id ?? model.id}
+          {model.keep_original && (
+            <small className={css.muted}>{t("models.editor.keepId", { id: model.id })}</small>
+          )}
+        </dd>
+        {!!model.routes?.length && (
+          <>
+            <dt>{t("models.routes.title")}</dt>
+            <dd>
+              {model.routes.map((route) => (
+                <div key={route.upstream_id}>
+                  {route.upstream_id}
+                  {route.weight !== null && ` · ${t("models.routes.weight")} ${route.weight}`}
+                  {!route.enabled && ` · ${t("models.avail.disabled")}`}
+                </div>
+              ))}
+            </dd>
+          </>
+        )}
+        {locks.length > 0 && (
+          <>
+            <dt>{t("models.locks.title")}</dt>
+            <dd className={css.lockList}>{lockTitle(locks)}</dd>
+          </>
+        )}
+        <dt>{t("models.rate.title")}</dt>
+        <dd>
+          {products.size ? (
+            [...products].map((profile) => {
+              const detail = details[profile];
+              const source = rateSource(detail);
+              const value =
+                rateOf(prices.get(profile)) ?? detail?.manual ?? detail?.measured?.rate ?? null;
+              return (
+                <div key={profile}>
+                  {profileLabel(profile)} ·{" "}
+                  {value === null
+                    ? t(source === "measured" ? "models.rate.unpriced" : "models.rate.unknown")
+                    : rateLabel(value, source)}
+                  {source === "measured" && <p className={css.note}>{measuredNote(detail)}</p>}
+                </div>
+              );
+            })
+          ) : (
+            <RateCell model={model} />
+          )}
+        </dd>
+        {probe && (
+          <>
+            <dt>{t("models.col.output")}</dt>
+            <dd>
+              <OutputProbeNote probe={probe} full />
+            </dd>
+          </>
+        )}
+      </dl>
+    </section>
+  );
 }
 /**
  * Locks are grouped by (profile, model) in the backend (app/diagnostic.py:93-150), so one
@@ -270,8 +357,7 @@ function rateTooltip(model: ModelRule): string | undefined {
  */
 const LOCK_SEVERITY: Record<string, number> = { model_block: 2, rate_limit: 1 };
 export function locksForModel(locks: ModelLock[], model: ModelRule): ModelLock[] {
-  const names = new Set([model.id, model.upstream_id ?? model.id]);
-  return locks.filter((lock) => names.has(lock.model));
+  return locks.filter((lock) => lock.model === model.id || lock.model === model.upstream_id);
 }
 export function worstLock(locks: ModelLock[]): ModelLock | null {
   let worst: ModelLock | null = null;
@@ -346,136 +432,144 @@ export function AvailabilityCell({
   );
 }
 
-/**
- * The catalog's columns. `id` doubles as the Table sort key, the column-visibility
- * storage key and the card-layout label, so it must stay stable across releases.
- *
- * Built per render rather than at module scope because the cells read live page
- * state (account total, diagnostic locks, the row actions' callbacks).
- */
-type ModelColumn = TableColumn<ModelRule> & {
-  /** Sort key. A column without one is not sorted by the header. */
-  sortValue?: (model: ModelRule) => number | string | undefined;
-  /** Windows and windows read largest-first. */
-  sortDescFirst?: boolean;
-  /** Offered by the column-visibility menu; identity and actions always stay. */
-  optional?: boolean;
-};
-function modelColumns({
-  totalAccounts,
-  locks,
-  health,
-  sparks,
-  onDetails,
-  onEdit,
-  onDelete,
-  actionsDisabled,
-  outputProbes,
-}: {
+type Translate = typeof t;
+type ModelColumn = TableColumn<ModelRule>;
+type ColumnOptions = {
   totalAccounts: number | null;
-  locks: ModelLock[];
+  locksByModel: Map<string, ModelLock[]>;
   health: Map<string, ModelHealth>;
+  healthState: string | null;
   sparks: Map<string, SparklineEntry>;
   outputProbes: Record<string, OutputProbe>;
   onDetails: (model: ModelRule) => void;
   onEdit: (model: ModelRule) => void;
   onDelete: (model: ModelRule) => void;
   actionsDisabled: boolean;
-}): ModelColumn[] {
+};
+
+// Put actions with the identity, not in a sticky overlay. With all columns enabled the
+// optional metrics can scroll without ever obscuring a button or the adjacent values.
+function modelColumns(
+  {
+    totalAccounts,
+    locksByModel,
+    health,
+    healthState,
+    sparks,
+    onDetails,
+    onEdit,
+    onDelete,
+    actionsDisabled,
+    outputProbes,
+  }: ColumnOptions,
+  t: Translate,
+): ModelColumn[] {
   return [
     {
       id: "id",
       header: t("models.col.id"),
       className: css.idCell,
       sortable: true,
-      sortValue: (m) => m.public_id,
-      // The line carries identity and state. Everything else about the rule — the display
-      // name, the route list, the original id a rename retains — is the tooltip's job: a
-      // table row is read across, not stacked (Table clips a cell to one line).
-      title: (m) =>
-        [
-          m.public_id,
-          m.upstream_id && m.upstream_id !== m.public_id ? `上游 ${m.upstream_id}` : "",
-          modelDisplayName(m),
-          (m.routes?.length ?? 0) > 1
-            ? `${t("models.routes.label")}：${m
-                .routes!.map(
-                  (route) =>
-                    `${route.upstream_id}${route.weight !== null ? ` · ${route.weight}` : ""}${
-                      route.enabled ? "" : `（${t("models.routes.remove")}）`
-                    }`,
-                )
-                .join("、")}`
-            : "",
-          m.keep_original ? `同时保留 ${m.id}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      cell: (m) => (
-        <span className={css.cellLine}>
-          {/* Enablement is the availability column's job: repeating the 已停用 badge here
-              put the same information twice in one row and squeezed the identity, which
-              then truncated both the name and the upstream id. */}
-          <strong className={css.modelName}>{m.public_id}</strong>
-          {/* Table rows are one line: an id and its upstream id both truncate when they
-              share the cell, so the table keeps the id and the tooltip carries the rest.
-              The card layout still shows both. */}
-          <small className={css.mono + " " + css.upstreamId}>{m.upstream_id ?? m.id}</small>
-          {m.custom && <Badge>自建</Badge>}
-          {m.media_kinds?.map((kind) => (
-            <Badge key={kind} tone="neutral">
-              {mediaKindKeys[kind] ? t(mediaKindKeys[kind]!) : kind}
-            </Badge>
-          ))}
-          {m.embedding && <Badge tone="neutral">{t("models.embedding")}</Badge>}
-          {m.rerank && <Badge tone="neutral">{t("models.rerank")}</Badge>}
+      cell: (model) => (
+        <span className={css.identity}>
+          <strong className={css.modelName}>{model.public_id}</strong>
+          {model.upstream_id && model.upstream_id !== model.public_id && (
+            <small className={css.mono}>{model.upstream_id}</small>
+          )}
+          {(model.custom || !!model.media_kinds?.length || model.embedding || model.rerank) && (
+            <span className={css.cellLine}>
+              {model.custom && <Badge>{t("models.custom")}</Badge>}
+              {model.media_kinds?.map((kind) => (
+                <Badge key={kind}>{mediaKindKeys[kind] ? t(mediaKindKeys[kind]) : kind}</Badge>
+              ))}
+              {model.embedding && <Badge>{t("models.embedding")}</Badge>}
+              {model.rerank && <Badge>{t("models.rerank")}</Badge>}
+            </span>
+          )}
+          <span className={css.rowActions}>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-haspopup="dialog"
+              aria-label={t("models.details")}
+              onClick={() => onDetails(model)}
+            >
+              {t("models.view")}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-haspopup="dialog"
+              aria-label={t("models.edit")}
+              disabled={actionsDisabled}
+              onClick={() => onEdit(model)}
+            >
+              {t("models.editShort")}
+            </Button>
+            {model.custom && (
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-haspopup="dialog"
+                className={css.remove}
+                disabled={actionsDisabled}
+                onClick={() => onDelete(model)}
+              >
+                {t("models.routes.remove")}
+              </Button>
+            )}
+          </span>
+        </span>
+      ),
+    },
+    {
+      id: "availability",
+      header: t("models.avail.title"),
+      cell: (model) => (
+        <AvailabilityCell
+          model={model}
+          total={totalAccounts}
+          locks={locksByModel.get(model.id) ?? noLocks}
+        />
+      ),
+    },
+    {
+      id: "boundary",
+      header: t("models.col.boundary"),
+      cell: (model) => (
+        <span className={css.scope}>
+          {boundaryScope(model)}
+          {legacyScope(model) && <Badge tone="warn">{t("models.legacy")}</Badge>}
+          {!!model.routes?.length && (
+            <small>{t("models.routeCount", { count: model.routes.length })}</small>
+          )}
         </span>
       ),
     },
     {
       id: "rate",
       header: t("models.col.rate"),
-      cell: (m) => <RateCell model={m} />,
-      title: rateTooltip,
+      cell: (model) => <RateCell model={model} />,
       sortable: true,
-      sortValue: rateValue,
-      optional: true,
-      // The optional columns also fold away on a narrow table (they stay in the card
-      // layout): at 1024 the eight-column catalogue would otherwise hide 可用性 behind
-      // the pinned actions column.
-      secondary: true,
     },
     {
       id: "capability",
       header: t("models.col.capability"),
-      cell: (m) => <CapabilityChips model={m} />,
-      optional: true,
-      secondary: true,
+      cell: (model) => <CapabilityChips model={model} />,
     },
     {
-      id: "availability",
-      header: t("models.avail.title"),
-      cell: (m) => (
-        <AvailabilityCell model={m} total={totalAccounts} locks={locksForModel(locks, m)} />
-      ),
-    },
-    {
-      // Seven-day health: the aggregate badge is available for every row (one shared
-      // dimensions query), the sparkline only for the busiest rows in the current
-      // view (one series request each, capped — see insights.tsx).
       id: "health",
       header: t("models.health.column"),
-      cell: (m) => {
-        // Aggregates are keyed by the requested model name (public_id); the rule id
-        // is only a local handle and would match nothing in the audit store.
-        const spark = sparks.get(m.public_id) ?? sparks.get(m.id);
+      cell: (model) => {
+        if (healthState) return <small className={css.muted}>{healthState}</small>;
+        const spark = sparks.get(model.public_id) ?? sparks.get(model.id);
         return (
           <ModelHealthCell
-            name={m.public_id}
-            health={healthFor(health, m)}
+            name={model.public_id}
+            health={healthFor(health, model)}
             spark={
               spark?.rows ? (
-                <HealthSparkline name={m.public_id} rows={spark.rows} />
+                <HealthSparkline name={model.public_id} rows={spark.rows} />
               ) : spark?.loading ? (
                 <small className={css.muted}>{t("models.health.loading")}</small>
               ) : undefined
@@ -483,104 +577,49 @@ function modelColumns({
           />
         );
       },
-      optional: true,
-      secondary: true,
     },
     {
       id: "context",
       header: t("models.col.context"),
-      cell: (m) => <SpecValue model={m} kind="input" />,
+      cell: (model) => <SpecValue model={model} kind="input" />,
       sortable: true,
-      sortValue: (m) => widestWindow(m, "input"),
-      sortDescFirst: true,
-      optional: true,
-      secondary: true,
     },
     {
       id: "output",
       header: t("models.col.output"),
-      cell: (m) => (
+      cell: (model) => (
         <>
-          <SpecValue model={m} kind="output" />
+          <SpecValue model={model} kind="output" />
           <OutputProbeNote
-            probe={outputProbes[m.public_id] ?? outputProbes[m.upstream_id ?? m.id]}
+            probe={outputProbes[model.public_id] ?? outputProbes[model.upstream_id ?? model.id]}
           />
         </>
       ),
       sortable: true,
-      sortValue: (m) => widestWindow(m, "output"),
-      sortDescFirst: true,
-      optional: true,
-      secondary: true,
     },
     {
       id: "effort",
       header: t("models.col.effort"),
-      cell: (m) => <EffortChips model={m} />,
-      optional: true,
-      secondary: true,
-    },
-    {
-      id: "boundary",
-      header: t("models.col.boundary"),
-      title: (m) =>
-        [
-          boundaryScope(m),
-          m.profile
-            ? profileLabel(m.profile)
-            : m.credential_ids.length
-              ? "严格绑定，不越界回退"
-              : "按账号能力选择",
-        ].join(" · "),
-      cell: (m) => (
-        <span className={css.cellLine}>
-          {boundaryScope(m)}
-          {bindingMode(m) === "legacy" && <Badge tone="warn">旧联合范围</Badge>}
-        </span>
-      ),
-      optional: true,
-      secondary: true,
-    },
-    {
-      id: "actions",
-      header: t("models.col.actions"),
-      // The one column that must survive every offset and every viewport: Table pins it
-      // to the right edge and the card layout keeps it as the row's last pair (P1-2).
-      actions: true,
-      cell: (m) => (
-        <Cluster gap="1">
-          <Button size="sm" onClick={() => onDetails(m)}>
-            模型详情
-          </Button>
-          <Button size="sm" disabled={actionsDisabled} onClick={() => onEdit(m)}>
-            编辑规则
-          </Button>
-          {m.custom && (
-            <Button
-              size="sm"
-              variant="danger"
-              disabled={actionsDisabled}
-              onClick={() => onDelete(m)}
-            >
-              删除
-            </Button>
-          )}
-        </Cluster>
-      ),
+      cell: (model) => <EffortChips model={model} />,
     },
   ];
 }
 
-type CatalogFilter = { region: string; capability: string; effort: string; price: string };
-const emptyFilter: CatalogFilter = { region: "", capability: "", effort: "", price: "" };
+type CatalogFilter = {
+  region: string;
+  capability: string;
+  effort: string;
+  price: string;
+  status: string;
+};
+const emptyFilter: CatalogFilter = {
+  region: "",
+  capability: "",
+  effort: "",
+  price: "",
+  status: "",
+};
 const EFFORT_FILTERS = ["low", "medium", "high", "xhigh", "max"];
-/** Unknown rates sort last: "not reported" must not read as the cheapest model. */
-function rateValue(model: ModelRule): number | undefined {
-  return rateOf(model.credits) ?? undefined;
-}
-function widestWindow(model: ModelRule, kind: "input" | "output"): number | undefined {
-  return specRange(model, kind === "input" ? "maxInputTokens" : "maxOutputTokens").at(-1);
-}
 /**
  * Which region a rule serves, in the order the backend resolves it: an explicit region
  * wins, then the product's prefix, and only then the accounts' own declarations.
@@ -597,11 +636,16 @@ export function modelHasRegion(model: ModelRule, region: "cn" | "intl"): boolean
     return false;
   return Object.keys(declarations).some((profile) => profile.startsWith(`${region}-`));
 }
-function matchesCatalog(model: ModelRule, query: string, filter: CatalogFilter): boolean {
-  if (query) {
-    const text = modelSearchText(model);
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (!terms.every((term) => text.includes(term))) return false;
+function matchesCatalog(model: ModelRule, filter: CatalogFilter): boolean {
+  if (filter.status) {
+    const status = !model.enabled
+      ? "disabled"
+      : model.available_credentials === undefined
+        ? "unknown"
+        : model.available_credentials > 0
+          ? "available"
+          : "unavailable";
+    if (status !== filter.status) return false;
   }
   if (filter.region) {
     if (filter.region === "auto") {
@@ -612,6 +656,8 @@ function matchesCatalog(model: ModelRule, query: string, filter: CatalogFilter):
     if (!model.media_kinds?.some((kind) => kind === "image" || kind === "edit")) return false;
   } else if (filter.capability === "media_video") {
     if (!model.media_kinds?.includes("video")) return false;
+  } else if (filter.capability === "embedding" || filter.capability === "rerank") {
+    if (!model[filter.capability]) return false;
   } else if (filter.capability) {
     const declared =
       model.capabilities && typeof model.capabilities === "object"
@@ -629,17 +675,12 @@ function matchesCatalog(model: ModelRule, query: string, filter: CatalogFilter):
   return true;
 }
 
-/**
- * Column visibility, persisted per browser. The catalog's secondary columns start hidden
- * (eight of them already scrolled sideways at 1280px); Table renders the remaining ones
- * and switches to the card layout below 900px by itself, so a phone never needs a
- * horizontal scrollbar to reach a column.
- */
+// Both table and cards use exactly the same persisted projection. Identity and
+// availability stay visible, including with an older preference that hid availability.
 const COLUMNS_KEY = "codebuddy.models.columns";
 const COLUMN_KEYS = [
   "rate",
   "capability",
-  "availability",
   "health",
   "context",
   "output",
@@ -660,19 +701,16 @@ function readHiddenColumns(): ColumnKey[] | null {
   }
 }
 function useColumnVisibility(): { hidden: ColumnKey[]; toggle: (id: ColumnKey) => void } {
-  const [hidden, setHidden] = useState<ColumnKey[]>(
-    () => readHiddenColumns() ?? [...DEFAULT_HIDDEN],
-  );
-  const toggle = (id: ColumnKey) =>
-    setHidden((old) => {
-      const next = old.includes(id) ? old.filter((key) => key !== id) : [...old, id];
-      try {
-        localStorage.setItem(COLUMNS_KEY, JSON.stringify(next));
-      } catch {
-        // 隐私模式或存储配额不足时只在本次会话内生效。
-      }
-      return next;
-    });
+  const [hidden, setHidden] = useState(() => readHiddenColumns() ?? DEFAULT_HIDDEN);
+  const toggle = (id: ColumnKey) => {
+    const next = hidden.includes(id) ? hidden.filter((key) => key !== id) : [...hidden, id];
+    setHidden(next);
+    try {
+      localStorage.setItem(COLUMNS_KEY, JSON.stringify(next));
+    } catch {
+      // Keep the session setting when local storage is unavailable.
+    }
+  };
   return { hidden, toggle };
 }
 
@@ -700,13 +738,19 @@ function ColumnMenu({
     anchor.current?.querySelector("button")?.focus();
   }, []);
   const placement = usePopover(open, close, anchor, menu, "end");
-  if (!columns.length) return null;
+  const menuId = useId();
+  useEffect(() => {
+    if (open && placement && !menu.current?.contains(document.activeElement))
+      menu.current?.querySelector("input")?.focus({ preventScroll: true });
+  }, [open, placement]);
   return (
     <div className={css.menuAnchor} ref={anchor}>
       <Button
         size="sm"
+        variant="ghost"
+        icon="settings"
         aria-expanded={open}
-        aria-haspopup="true"
+        aria-controls={open ? menuId : undefined}
         onClick={() => setOpen((value) => !value)}
       >
         {label}
@@ -715,7 +759,13 @@ function ColumnMenu({
         createPortal(
           <div
             ref={menu}
+            id={menuId}
             role="group"
+            onBlur={(event) => {
+              const next = event.relatedTarget;
+              if (next && !event.currentTarget.contains(next) && !anchor.current?.contains(next))
+                setOpen(false);
+            }}
             aria-label={label}
             className={css.menu}
             style={
@@ -741,6 +791,100 @@ function ColumnMenu({
   );
 }
 
+function AccountBindings({
+  credentials,
+  selected,
+  onChange,
+}: {
+  credentials: Credential[] | null;
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const t = useT();
+  const [query, setQuery] = useState("");
+  const chosen = useMemo(() => new Set(selected), [selected]);
+  const known = useMemo(() => new Set(credentials?.map((row) => row.id)), [credentials]);
+  const term = query.trim().toLowerCase();
+  const matches = term
+    ? credentials?.filter((row) => {
+        const profile = typeof row.profile === "string" ? row.profile : "";
+        return `${row.name ?? ""} ${row.id} ${profile} ${profileLabel(profile)}`
+          .toLowerCase()
+          .includes(term);
+      })
+    : credentials;
+  const remove = (id: string) => onChange(selected.filter((value) => value !== id));
+  return (
+    <fieldset className={css.formGroup}>
+      <legend>
+        {t("models.editor.choices")} ({selected.length})
+      </legend>
+      {credentials === null ? (
+        <p className={css.note}>{t("models.editor.unloaded")}</p>
+      ) : !credentials.length ? (
+        <p className={css.note}>{t("models.editor.noAccounts")}</p>
+      ) : (
+        <>
+          {(credentials.length > 6 || query) && (
+            <SearchInput
+              value={query}
+              onChange={setQuery}
+              aria-label={t("models.editor.search")}
+              placeholder={t("models.editor.search")}
+            />
+          )}
+          <div className={css.choices}>
+            {matches?.map((credential) => (
+              <label className={css.choice} key={credential.id}>
+                <input
+                  type="checkbox"
+                  checked={chosen.has(credential.id)}
+                  onChange={(e) => {
+                    if (e.target.checked) onChange([...selected, credential.id]);
+                    else remove(credential.id);
+                  }}
+                />
+                <span>
+                  <strong>{credential.name ?? credential.id}</strong>
+                  <small>
+                    {typeof credential.profile === "string"
+                      ? profileLabel(credential.profile)
+                      : t("models.unknownProduct")}
+                  </small>
+                </span>
+                {needsAttention(credential) && (
+                  <Badge tone="warn">
+                    {credential.enabled === false && !credential.health
+                      ? t("models.avail.disabled")
+                      : credentialHealthLabel(credential)}
+                  </Badge>
+                )}
+              </label>
+            ))}
+            {!matches?.length && <p className={css.note}>{t("models.noMatchHint")}</p>}
+          </div>
+        </>
+      )}
+      {selected.map((id) =>
+        known.has(id) ? null : (
+          <label className={css.check} key={id}>
+            <input type="checkbox" checked onChange={() => remove(id)} />
+            {id} · {t("models.editor.outside")}
+          </label>
+        ),
+      )}
+    </fieldset>
+  );
+}
+
+// Unchanged catalog groups must stay automatic. A manually edited weight, disabled
+// candidate or custom list must survive later edits and enable/disable operations.
+function hasSavedRoutes(model: ModelRule) {
+  return !!model.routes?.some(
+    (route) => model.custom || route.source === "manual" || route.weight !== null || !route.enabled,
+  );
+}
+
 export function ModelEditor({
   model,
   models,
@@ -761,30 +905,34 @@ export function ModelEditor({
   creating?: boolean;
 }) {
   const t = useT();
-  const [rule, setRule] = useState({
+  const [rule, setRule] = useState<ModelRule>(() => ({
     ...model,
     upstream_id: model.upstream_id ?? model.id,
-    routes: model.routes?.map((route) => ({ ...route })),
     region:
       model.region ||
       (!model.credential_ids.length && profiles.includes(model.profile)
         ? model.profile.split("-")[0]
         : ""),
-  });
+  }));
   const [mode, setMode] = useState<Mode>(() => bindingMode(model));
-  const [routesTouched, setRoutesTouched] = useState(
-    () => model.routes?.some((route) => route.source === "manual") ?? false,
-  );
+  const [expanded, setExpanded] = useState(() => hasSavedRoutes(model));
+  const manualRoutes = hasSavedRoutes(rule);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<"save" | "preview" | null>(null);
+  const busy = pending !== null;
   const [preview, setPreview] = useState<Preview | null>(null);
   const request = useRef<AbortController | null>(null);
   const suggestions = useId();
+  const formId = useId();
+  const upstreamOptions = useMemo(
+    () => [...new Set(models.map((row) => row.upstream_id ?? row.id))],
+    [models],
+  );
   useEffect(() => () => request.current?.abort(), []);
   const update = <K extends keyof ModelRule>(key: K, value: ModelRule[K]) => {
     setRule((old) => ({ ...old, [key]: value }));
-    if (key === "routes") setRoutesTouched(true);
     setPreview(null);
+    setError(null);
   };
   const chooseMode = (next: Mode) => {
     setMode(next);
@@ -801,25 +949,20 @@ export function ModelEditor({
   const run = (save: boolean) => {
     const invalid =
       validateRule(rule, models, t) ??
-      (mode === "accounts" && !rule.credential_ids.length ? "请选择至少一个账号" : null);
+      (mode === "accounts" && !rule.credential_ids.length
+        ? t("models.editor.selectAccount")
+        : null);
     if (invalid) {
+      if (rule.routes) setExpanded(true);
       setError(invalid);
       return;
     }
     setError(null);
-    setBusy(true);
+    setPending(save ? "save" : "preview");
     const controller = new AbortController();
     request.current = controller;
     const payload = {
-      revision,
-      public_id: rule.public_id,
-      upstream_id: rule.upstream_id,
-      ...(routesTouched && rule.routes?.length ? { routes: rule.routes } : {}),
-      enabled: rule.enabled,
-      keep_original: rule.keep_original,
-      region: rule.region || null,
-      profile: rule.profile || null,
-      credential_ids: rule.credential_ids,
+      ...bulkPayload(rule, rule.enabled, revision),
       credits_override: rule.credits_override ?? {},
     };
     const path = creating ? "/models" : `/models/${encodeURIComponent(model.id)}`;
@@ -836,7 +979,7 @@ export function ModelEditor({
         if (save) {
           const result = object(response.data);
           if (!Number.isInteger(result.revision) || Number(result.revision) <= revision)
-            throw new Error("后端未确认模型保存，请刷新后核验");
+            throw new Error(t("models.bulk.unconfirmed"));
           onSaved();
           onClose();
         } else {
@@ -854,164 +997,103 @@ export function ModelEditor({
         if (!controller.signal.aborted) setError(errorMessage(err));
       })
       .finally(() => {
-        if (!controller.signal.aborted) setBusy(false);
+        if (!controller.signal.aborted) setPending(null);
       });
   };
   const routes = rule.routes ?? [];
   const patchRoute = (index: number, patch: RecordValue) =>
     update(
       "routes",
-      routes.map((item, i) => (i === index ? { ...item, ...patch } : item)),
+      routes.map((item, i) => (i === index ? { ...item, ...patch, source: "manual" } : item)),
     );
   return (
     <Drawer
-      title={creating ? "新增模型" : "编辑模型规则"}
+      title={creating ? t("models.add") : t("models.editor.title")}
       closeLabel={t("common.closeDrawer")}
       onClose={onClose}
       dismissDisabled={busy}
+      footer={
+        <>
+          {error && (
+            <div className={css.footerError}>
+              <ErrorNotice message={error} />
+            </div>
+          )}
+          <Button type="submit" form={formId} value="preview" disabled={busy}>
+            {t(pending === "preview" ? "models.editor.previewing" : "models.editor.preview")}
+          </Button>
+          <Button type="submit" form={formId} variant="primary" value="save" disabled={busy}>
+            {t(
+              pending === "save"
+                ? "models.editor.saving"
+                : creating
+                  ? "models.editor.create"
+                  : "models.editor.save",
+            )}
+          </Button>
+        </>
+      }
     >
-      <p className={css.note}>
-        对外 ID 供客户端使用，上游 ID
-        是发送给官方后端的模型名称。两者独立，账号能力与额度校验仍然生效。
-      </p>
       <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          run(true);
+        id={formId}
+        onSubmit={(event) => {
+          event.preventDefault();
+          const submitter = (event.nativeEvent as SubmitEvent).submitter;
+          if (!busy) run(submitter instanceof HTMLButtonElement && submitter.value === "save");
         }}
       >
         <fieldset className={css.formStack} disabled={busy}>
           <div className={css.formGrid}>
-            <Field label="对外 ID">
+            <Field label={t("models.editor.public")}>
               <Input
                 value={rule.public_id}
                 required
                 maxLength={160}
-                placeholder="例如 my-coding-model"
+                placeholder={t("models.editor.publicHint")}
                 onChange={(e) => update("public_id", e.target.value)}
               />
             </Field>
-            <Field label="上游 ID">
+            <Field label={t("models.editor.upstream")}>
               <Input
                 value={rule.upstream_id}
                 required
                 maxLength={160}
                 list={suggestions}
-                placeholder="实际调用的模型 ID"
+                placeholder={t("models.editor.upstreamHint")}
                 onChange={(e) => update("upstream_id", e.target.value)}
               />
             </Field>
           </div>
           <datalist id={suggestions}>
-            {[...new Set(models.map((model) => model.upstream_id ?? model.id))].map((id) => (
+            {upstreamOptions.map((id) => (
               <option key={id} value={id} />
             ))}
           </datalist>
-          <fieldset className={css.formGroup}>
-            <legend>{t("models.routes.title")}</legend>
-            <p className={css.note}>{t("models.routes.help")}</p>
-            {routes.length > 0 && (
-              <Stack gap="2">
-                {routes.map((route, index) => (
-                  <div className={css.routeRow} key={`${route.upstream_id}-${index}`}>
-                    <Input
-                      value={route.upstream_id}
-                      list={suggestions}
-                      aria-label={`路由 ${index + 1} 的上游模型 ID`}
-                      placeholder="上游模型 ID"
-                      onChange={(e) => patchRoute(index, { upstream_id: e.target.value })}
-                    />
-                    <Input
-                      type="number"
-                      min={0}
-                      max={1000}
-                      step="any"
-                      value={route.weight ?? ""}
-                      aria-label={`路由 ${index + 1} 权重`}
-                      placeholder={t("models.routes.weight")}
-                      onChange={(e) =>
-                        patchRoute(index, {
-                          weight: e.target.value === "" ? null : Number(e.target.value),
-                        })
-                      }
-                    />
-                    <label className={css.check}>
-                      <input
-                        type="checkbox"
-                        checked={route.enabled}
-                        onChange={(e) => patchRoute(index, { enabled: e.target.checked })}
-                      />
-                      {t("models.routes.enabled")}
-                    </label>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() =>
-                        update(
-                          "routes",
-                          routes.filter((_, i) => i !== index),
-                        )
-                      }
-                    >
-                      {t("models.routes.remove")}
-                    </Button>
-                  </div>
-                ))}
-              </Stack>
-            )}
-            <Cluster gap="2">
-              <Button
-                size="sm"
-                onClick={() =>
-                  update("routes", [
-                    ...routes,
-                    {
-                      upstream_id: rule.upstream_id,
-                      weight: null,
-                      enabled: true,
-                      source: "manual",
-                    },
-                  ])
-                }
-              >
-                {t("models.routes.add")}
-              </Button>
-            </Cluster>
-          </fieldset>
-          <Cluster gap="3">
+          <Cluster gap="4">
             <label className={css.switchLine}>
               <Switch
-                label="启用模型"
+                label={t("models.editor.enabled")}
                 checked={rule.enabled}
                 onChange={(value) => update("enabled", value)}
               />
-              <span>启用模型</span>
+              <span>{t("models.editor.enabled")}</span>
             </label>
             {!creating && !model.custom && (
               <label className={css.switchLine}>
                 <Switch
-                  label="同时保留原模型 ID"
+                  label={t("models.editor.keep")}
                   checked={rule.keep_original}
                   onChange={(value) => update("keep_original", value)}
                 />
-                <span>同时保留原模型 ID</span>
+                <span>{t("models.editor.keep")}</span>
               </label>
             )}
           </Cluster>
           <fieldset className={css.formGroup}>
-            <legend>选择路由方式</legend>
+            <legend>{t("models.editor.mode")}</legend>
             <div className={css.modeGroup}>
-              {(
-                [
-                  ["auto", "自动选择", "按现有账号能力选路"],
-                  ["accounts", "指定账号", "只使用选中的账号"],
-                  ["region", "指定区域", "仅从该区域中选择"],
-                ] as const
-              ).map(([value, label, hint]) => (
-                <label
-                  className={`${css.modeOption} ${mode === value ? css.modeSelected : ""}`}
-                  key={value}
-                >
+              {(["auto", "accounts", "region"] as const).map((value) => (
+                <label key={value} className={css.modeOption}>
                   <input
                     type="radio"
                     name={`route-${suggestions}`}
@@ -1019,113 +1101,157 @@ export function ModelEditor({
                     checked={mode === value}
                     onChange={() => chooseMode(value)}
                   />
-                  <span>
-                    <strong>{label}</strong>
-                    <small>{hint}</small>
-                  </span>
+                  {t(
+                    value === "auto"
+                      ? "models.editor.auto"
+                      : value === "accounts"
+                        ? "models.editor.bound"
+                        : "models.editor.regionMode",
+                  )}
                 </label>
               ))}
             </div>
-            <p className={css.note}>
-              账号与区域二选一，切换方式会清除另一种绑定；不可用时不越界回退。
-            </p>
+            {mode === "legacy" ? (
+              <p className={css.warning}>{t("models.editor.legacy")}</p>
+            ) : mode !== "auto" ? (
+              <p className={css.note}>{t("models.editor.scopeHint")}</p>
+            ) : null}
+            {mode === "region" && (
+              <div className={css.formGrid}>
+                <Field label={t("models.editor.region")}>
+                  <Select
+                    label={t("models.editor.region")}
+                    value={rule.region}
+                    onChange={(region) => {
+                      setRule((old) => ({
+                        ...old,
+                        region,
+                        profile: old.profile.startsWith(`${region}-`) ? old.profile : "",
+                      }));
+                      setError(null);
+                      setPreview(null);
+                    }}
+                  >
+                    <option value="cn">{t("models.region.cn")} · CN</option>
+                    <option value="intl">{t("models.region.intl")} · INTL</option>
+                  </Select>
+                </Field>
+                <Field label={t("models.editor.product")}>
+                  <Select
+                    label={t("models.editor.product")}
+                    value={rule.profile}
+                    onChange={(value) => update("profile", value)}
+                  >
+                    <option value="">{t("models.editor.anyProduct")}</option>
+                    {profiles
+                      .filter((profile) => profile.startsWith(`${rule.region}-`))
+                      .map((profile) => (
+                        <option key={profile} value={profile}>
+                          {profileLabel(profile)}
+                        </option>
+                      ))}
+                  </Select>
+                </Field>
+              </div>
+            )}
+            {mode === "accounts" && (
+              <AccountBindings
+                credentials={credentials}
+                selected={rule.credential_ids}
+                onChange={(ids) => update("credential_ids", ids)}
+              />
+            )}
           </fieldset>
-          {mode === "legacy" && (
-            <p className={css.warning}>
-              旧规则同时设置了账号和区域。当前仍按原交集执行，请明确选择一种路由方式后再保存。
-            </p>
-          )}
-          {mode === "region" && (
-            <div className={css.formGrid}>
-              <Field label="区域">
-                <Select
-                  label="区域"
-                  value={rule.region || (rule.profile.startsWith("intl-") ? "intl" : "cn")}
-                  onChange={(value) => {
-                    const region = value;
-                    setRule((old) => ({
-                      ...old,
-                      region,
-                      profile: old.profile.startsWith(`${region}-`) ? old.profile : "",
-                    }));
-                    setPreview(null);
-                  }}
-                >
-                  <option value="cn">中国大陆 · CN</option>
-                  <option value="intl">国际 · INTL</option>
-                </Select>
-              </Field>
-              <Field label="产品">
-                <Select
-                  label="产品"
-                  value={rule.profile}
-                  onChange={(value) => update("profile", value)}
-                >
-                  <option value="">不限产品</option>
-                  {profiles
-                    .filter((profile) => !rule.region || profile.startsWith(`${rule.region}-`))
-                    .map((profile) => (
-                      <option key={profile} value={profile}>
-                        {profileLabel(profile)}
-                      </option>
-                    ))}
-                </Select>
-              </Field>
-            </div>
-          )}
-          {mode === "accounts" && (
-            <fieldset className={css.formGroup}>
-              <legend>指定凭证</legend>
-              {credentials === null ? (
-                <p className={css.note}>凭证列表未加载，现有绑定保持不变。</p>
-              ) : !credentials.length ? (
-                <p className={css.note}>暂无账号，请先在凭证管理添加。</p>
-              ) : (
-                credentials.map((credential) => (
-                  <label className={css.choice} key={credential.id}>
+          <details
+            className={css.routeOptions}
+            open={expanded}
+            onToggle={(event) => setExpanded(event.currentTarget.open)}
+          >
+            <summary>
+              {t("models.routes.title")}
+              <small>
+                {t(manualRoutes ? "models.editor.manual" : "models.editor.inherited")}
+                {routes.length > 0 && ` · ${t("models.routeCount", { count: routes.length })}`}
+              </small>
+            </summary>
+            <Stack gap="3">
+              <p className={css.note}>{t("models.routes.help")}</p>
+              {routes.map((route, index) => (
+                <div className={css.routeRow} key={index}>
+                  <Input
+                    value={route.upstream_id}
+                    maxLength={160}
+                    list={suggestions}
+                    aria-label={t("models.editor.routeId", { index: index + 1 })}
+                    placeholder={t("models.editor.upstreamHint")}
+                    onChange={(e) => patchRoute(index, { upstream_id: e.target.value })}
+                  />
+                  <Input
+                    type="number"
+                    min={0}
+                    max={1000}
+                    step="any"
+                    value={route.weight ?? ""}
+                    aria-label={t("models.editor.weight", { index: index + 1 })}
+                    placeholder={t("models.routes.weight")}
+                    onInvalid={() => setExpanded(true)}
+                    onChange={(e) =>
+                      patchRoute(index, {
+                        weight: e.target.value === "" ? null : Number(e.target.value),
+                      })
+                    }
+                  />
+                  <label className={css.check}>
                     <input
                       type="checkbox"
-                      checked={rule.credential_ids.includes(credential.id)}
-                      onChange={(e) =>
-                        update(
-                          "credential_ids",
-                          e.target.checked
-                            ? [...rule.credential_ids, credential.id]
-                            : rule.credential_ids.filter((id) => id !== credential.id),
-                        )
-                      }
+                      checked={route.enabled}
+                      onChange={(e) => patchRoute(index, { enabled: e.target.checked })}
                     />
-                    <span>
-                      <strong>{credential.name ?? credential.id}</strong>
-                      <small>
-                        {typeof credential.profile === "string"
-                          ? profileLabel(credential.profile)
-                          : "产品未知"}
-                      </small>
-                    </span>
-                    {credential.enabled === false && <Badge tone="warn">已停用</Badge>}
+                    {t("models.routes.enabled")}
                   </label>
-                ))
-              )}
-              {rule.credential_ids
-                .filter((id) => !credentials?.some((credential) => credential.id === id))
-                .map((id) => (
-                  <label className={css.check} key={id}>
-                    <input
-                      type="checkbox"
-                      checked
-                      onChange={() =>
-                        update(
-                          "credential_ids",
-                          rule.credential_ids.filter((value) => value !== id),
-                        )
-                      }
-                    />
-                    {id} · 未在当前列表中
-                  </label>
-                ))}
-            </fieldset>
-          )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      update(
+                        "routes",
+                        routes
+                          .filter((_, i) => i !== index)
+                          .map((item) => ({ ...item, source: "manual" })),
+                      )
+                    }
+                  >
+                    {t("models.routes.remove")}
+                  </Button>
+                </div>
+              ))}
+              <Cluster gap="2">
+                <Button
+                  icon="plus"
+                  size="sm"
+                  disabled={routes.length >= 100}
+                  onClick={() =>
+                    update("routes", [
+                      ...routes,
+                      {
+                        upstream_id: routes.length ? "" : (rule.upstream_id ?? ""),
+                        weight: null,
+                        enabled: true,
+                        source: "manual",
+                      },
+                    ])
+                  }
+                >
+                  {t("models.routes.add")}
+                </Button>
+                {(manualRoutes || rule.routes?.length === 0) && (
+                  <Button size="sm" variant="ghost" onClick={() => update("routes", undefined)}>
+                    {t("models.editor.clearRoutes")}
+                  </Button>
+                )}
+              </Cluster>
+            </Stack>
+          </details>
           {!creating && !model.custom && (
             <RateOverrideFields
               model={model}
@@ -1135,15 +1261,6 @@ export function ModelEditor({
               disabled={busy}
             />
           )}
-          <ErrorNotice message={error} />
-          <Cluster gap="2">
-            <Button disabled={busy} onClick={() => run(false)}>
-              预览候选路由
-            </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
-              {busy ? "处理中…" : creating ? "创建模型" : "保存规则"}
-            </Button>
-          </Cluster>
         </fieldset>
       </form>
       {preview && (
@@ -1176,6 +1293,8 @@ export function bulkPayload(model: ModelRule, enabled: boolean, revision: number
     revision,
     public_id: model.public_id,
     upstream_id: model.upstream_id ?? model.id,
+    ...(hasSavedRoutes(model) ? { routes: model.routes } : {}),
+    ...(model.credits_override ? { credits_override: model.credits_override } : {}),
     enabled,
     keep_original: model.keep_original,
     region: model.region || null,
@@ -1188,108 +1307,194 @@ export function legacyScope(model: ModelRule): boolean {
   return model.credential_ids.length > 0 && Boolean(model.region || model.profile);
 }
 
-/**
- * The catalog's order: reported values first, unknown last in both directions. Table owns
- * the header's aria-sort; the page owns the order, because "not reported" is a page rule.
- */
-function sortedRows(rows: ModelRule[], columns: ModelColumn[], sort: TableSort): ModelRule[] {
-  const column = sort ? columns.find((candidate) => candidate.id === sort.id) : undefined;
-  const value = column?.sortValue;
-  if (!sort || !value) return rows;
-  const direction = sort.desc ? -1 : 1;
-  return [...rows].sort((left, right) => {
-    const a = value(left);
-    const b = value(right);
-    if (a === undefined) return b === undefined ? 0 : 1;
-    if (b === undefined) return -1;
-    if (typeof a === "number" && typeof b === "number") return (a - b) * direction;
-    return String(a).localeCompare(String(b)) * direction;
-  });
+const catalogSortValues = {
+  id: (model: ModelRule) => model.public_id,
+  rate: (model: ModelRule) => rateOf(model.credits) ?? undefined,
+};
+
+function sortedRows(rows: ModelRule[], sort: TableSort) {
+  if (sort?.id !== "context" && sort?.id !== "output")
+    return sortRows(rows, catalogSortValues, sort);
+  // A window can span multiple products and declarations. Compute it once per model,
+  // not for both sides of every comparator call.
+  const key = sort.id === "context" ? "maxInputTokens" : "maxOutputTokens";
+  const values = new Map<string, number | undefined>();
+  for (const model of rows) values.set(model.id, specRange(model, key).at(-1));
+  return sortRows(rows, { [sort.id]: (model) => values.get(model.id) }, sort);
 }
 
 function rateProbeTitle(job: Job) {
-  return job.meta.scope === "all" ? "一键检测倍率" : `倍率探测 · ${text(job.meta.scope)}`;
+  return job.meta.scope === "all"
+    ? t("models.probe.all")
+    : t("models.probe.title", { model: text(job.meta.scope) });
 }
+
 function notifyRateProbe(job: Job) {
   notify({
     key: "rate-probe",
     tone: (number(job.meta.failed) ?? 0) > 0 ? "warn" : "good",
-    title: `${rateProbeTitle(job)}已完成`,
-    body: (
-      <span>
-        {job.total
-          ? `实测计费 ${text(job.meta.billed)} · 确认免费 ${text(job.meta.free)} · 失败 ${text(job.meta.failed)}`
-          : "没有目录声明 0x 的模型"}
-      </span>
-    ),
+    title: t("models.probe.complete", { title: rateProbeTitle(job) }),
+    body: job.total
+      ? t("models.probe.summary", {
+          billed: text(job.meta.billed),
+          free: text(job.meta.free),
+          failed: text(job.meta.failed),
+        })
+      : t("models.probe.noFree"),
   });
 }
+
 const scanSummary = (scan: CatalogScan) =>
-  `成功 ${scan.success} · 失败 ${scan.failed} · 目录差异 ${scan.differences}`;
+  t("models.scanSummary", {
+    success: scan.success,
+    failed: scan.failed,
+    differences: scan.differences,
+  });
+
 function notifyScan(scan: CatalogScan) {
   const versions = Object.entries(scan.profiles)
     .filter(([, row]) => row.distinct > 1)
-    .map(([name, row]) => `${name}：${row.distinct} 组目录版本`)
-    .join("；");
+    .map(([name, row]) => t("models.scanVersions", { name, count: row.distinct }))
+    .join(" · ");
   const failed = scan.status === "failed";
   notify({
     key: "scan",
     tone: failed ? "bad" : scan.failed > 0 ? "warn" : "good",
-    title: failed ? "全量扫描失败" : "全量扫描已完成",
+    title: t(failed ? "models.scanFailed" : "models.scanDone"),
     body: (
       <>
         <span>{scanSummary(scan)}</span>
         {failed && scan.error && <span>{scan.error}</span>}
         {versions && <span>{versions}</span>}
-        {(failed || scan.failed > 0) && <span>失败账号保留上次成功的目录。</span>}
+        {(failed || scan.failed > 0) && <span>{t("models.scanRetained")}</span>}
       </>
     ),
   });
 }
+
+const CatalogTable = memo(function CatalogTable({
+  rows,
+  columns,
+  selected,
+  onChange,
+  sort,
+  onSort,
+}: {
+  rows: ModelRule[];
+  columns: ModelColumn[];
+  selected: ReadonlySet<string>;
+  onChange: (selection: ReadonlySet<string>) => void;
+  sort: TableSort;
+  onSort: (id: string) => void;
+}) {
+  const t = useT();
+  return (
+    <Table
+      className={css.catalog}
+      compactBelow={0}
+      label={t("models.catalog")}
+      columns={columns}
+      rows={rows}
+      rowKey={(model) => model.id}
+      sort={sort}
+      onSort={onSort}
+      sortName={(label, direction) =>
+        direction === "none"
+          ? label
+          : t(direction === "ascending" ? "models.filter.asc" : "models.filter.desc", { label })
+      }
+      selection={{
+        selected,
+        onChange,
+        rowLabel: (model) => t("models.select.row", { name: model.public_id }),
+        selectAllLabel: t("models.select.all"),
+      }}
+    />
+  );
+});
+
+const noModels: ModelRule[] = [];
+const noLocks: ModelLock[] = [];
+
 export function Models() {
+  const t = useT();
   const resource = useResource("/models", modelResponse, { cache: true });
+  const models = resource.data?.models ?? noModels;
   const credentials = useResource("/credentials", credentialResponse, { cache: true });
   // Advisory only: without the diagnostic endpoint the table still shows the account
   // counts the model catalog itself reports.
   const diagnostic = useFusionResource("/admin/diagnostic", null, normalizeModelLocks);
-  const locks = useMemo(() => diagnostic.data?.model_locks ?? [], [diagnostic.data]);
+  const locksByModel = useMemo(() => {
+    const locks = diagnostic.data?.model_locks;
+    const matched = new Map<string, ModelLock[]>();
+    if (!locks?.length) return matched;
+    const byName = new Map<string, ModelLock[]>();
+    for (const lock of locks) {
+      const bucket = byName.get(lock.model);
+      if (bucket) bucket.push(lock);
+      else byName.set(lock.model, [lock]);
+    }
+    for (const model of models) {
+      const local = byName.get(model.id);
+      const upstream = model.upstream_id ? byName.get(model.upstream_id) : undefined;
+      // Preserve diagnostic order on ties when the rule and upstream both have locks.
+      if (local && upstream && local !== upstream)
+        matched.set(model.id, locksForModel(locks, model));
+      else if (local) matched.set(model.id, local);
+      else if (upstream) matched.set(model.id, upstream);
+    }
+    return matched;
+  }, [diagnostic.data, models]);
   const totalAccounts = credentials.data?.length ?? null;
   const [query, setQuery] = useState("");
   const [detailsId, setDetailsId] = useState<string | null>(null);
-  const detailed = resource.data?.models.find((model) => model.id === detailsId);
-  const [editing, setEditing] = useState<ModelRule | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [editorRevision, setEditorRevision] = useState<number | null>(null);
-  const [deleting, setDeleting] = useState<ModelRule | null>(null);
+  const detailed = detailsId ? models.find((model) => model.id === detailsId) : null;
+  // Keep the draft and its optimistic-lock revision together during catalog refreshes.
+  const [editor, setEditor] = useState<{ model: ModelRule; revision: number } | null>(null);
+  const [deleting, setDeleting] = useState<{ model: ModelRule; revision: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [scan, setScan] = useState<CatalogScan | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
-  const outputProbes = useOutputProbes();
+  const { hidden, toggle: toggleColumn } = useColumnVisibility();
+  const outputProbes = useOutputProbes(!!detailed || !hidden.includes("output"));
   const rateJob = useRateProbeJob((job) => {
     resource.reload();
     notifyRateProbe(job);
   });
   // Only a scan this page watched finish raises a toast; a reload does not repeat an old one.
   const scanRunning = useRef(false);
+  const readingScan = useRef<AbortController | null>(null);
+  const reload = resource.reload;
   const loadScan = useCallback(() => {
+    if (readingScan.current) return;
+    const controller = new AbortController();
+    readingScan.current = controller;
     void api
-      .get("/models/scan")
+      .get("/models/scan", { signal: controller.signal })
       .then((response) => {
+        if (controller.signal.aborted) return;
         const next = catalogScanResponse(response.data);
         setScan(next);
-        // A scan that just finished may have refreshed the catalog list.
-        if (next.status === "completed" || next.status === "failed") resource.reload();
-        if (next.status !== "running" && scanRunning.current) notifyScan(next);
+        if (next.status !== "running" && scanRunning.current) {
+          reload();
+          notifyScan(next);
+        }
         scanRunning.current = next.status === "running";
       })
       .catch(() => {
-        // 被动状态轮询失败不升级为页面错误；提交扫描的失败才提示。
+        // Passive status reads are advisory; a failed submission is shown below.
+      })
+      .finally(() => {
+        if (readingScan.current === controller) readingScan.current = null;
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [reload]);
   useEffect(() => {
-    loadScan(); // An in-progress scan survives page reloads.
+    loadScan();
+    return () => {
+      readingScan.current?.abort();
+      readingScan.current = null;
+    };
   }, [loadScan]);
   useEffect(() => {
     if (scan?.status !== "running") return;
@@ -1297,7 +1502,9 @@ export function Models() {
     return () => clearInterval(timer);
   }, [scan?.status, loadScan]);
   const startScan = () => {
-    if (scanBusy) return;
+    if (scanBusy || scanRunning.current) return;
+    readingScan.current?.abort();
+    readingScan.current = null;
     setScanBusy(true);
     setError(null);
     void api
@@ -1306,7 +1513,10 @@ export function Models() {
         const next = catalogScanResponse(response.data);
         scanRunning.current = next.status === "running";
         setScan(next);
-        resource.reload();
+        if (!scanRunning.current) {
+          reload();
+          notifyScan(next);
+        }
       })
       .catch((err: unknown) => setError(errorMessage(err)))
       .finally(() => setScanBusy(false));
@@ -1324,13 +1534,11 @@ export function Models() {
         notify({
           key: "guard",
           tone: "good",
-          title: `${key === "model_guard" ? "表外模型拦截" : "模型能力预检"}已${next ? "开启" : "关闭"}`,
-          body:
-            key === "model_capability_guard" && !next ? (
-              <span>
-                仅关闭新增能力预检；元数据展示、国际图片归并及其他安全限制不变，新请求生效。
-              </span>
-            ) : undefined,
+          title: t("models.guard.saved", {
+            name: t(key === "model_guard" ? "models.guard.catalog" : "models.guard.capability"),
+            state: t(next ? "models.guard.on" : "models.guard.off"),
+          }),
+          body: key === "model_capability_guard" && !next ? t("models.guard.hint") : undefined,
         });
         resource.reload();
       })
@@ -1339,16 +1547,26 @@ export function Models() {
   };
   const [filter, setFilter] = useState<CatalogFilter>(emptyFilter);
   const [sort, setSort] = useState<TableSort>(null);
-  const filtering = Boolean(
-    query || filter.region || filter.capability || filter.effort || filter.price,
+  const [moreFilters, setMoreFilters] = useState(false);
+  const narrow = useNarrowViewport();
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const showTools = !narrow || toolsOpen;
+  const filtersId = useId();
+  const extraCount = Number(!!filter.effort) + Number(!!filter.price);
+  const terms = useMemo(() => query.toLowerCase().split(/\s+/).filter(Boolean), [query]);
+  const searching = terms.length > 0;
+  const filtering = searching || Object.values(filter).some(Boolean);
+  const searchIndex = useMemo(
+    () => (searching ? models.map(modelSearchText) : null),
+    [models, searching],
   );
-  // The table sorts and the page decides which rows are eligible. Keeping the filter here
-  // (not in a column filter model) is what makes "select all" mean "these visible rows"
-  // for the bulk action below.
-  const rows = useMemo(
-    () => resource.data?.models.filter((model) => matchesCatalog(model, query, filter)),
-    [resource.data, query, filter],
-  );
+  const rows = useMemo(() => {
+    if (!filtering) return models;
+    return models.filter((model, index) => {
+      if (searchIndex && !terms.every((term) => searchIndex[index].includes(term))) return false;
+      return matchesCatalog(model, filter);
+    });
+  }, [models, searchIndex, terms, filter, filtering]);
 
   const [bulkAction, setBulkAction] = useState<BulkAction | null>(null);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -1356,52 +1574,69 @@ export function Models() {
   // Seven-day health: one shared aggregate covers every row, while sparklines are
   // loaded only for the busiest rows of the current view (see insights.tsx).
   const modelHealth = useModelHealth();
+  const showHealth = !hidden.includes("health");
   const sparkKeys = useMemo(
-    () => sparklineKeys(rows, modelHealth.byModel),
-    [rows, modelHealth.byModel],
+    () => (showHealth ? sparklineKeys(rows, modelHealth.byModel) : []),
+    [rows, modelHealth.byModel, showHealth],
   );
   const sparks = useModelSparklines(sparkKeys);
+  const healthState = modelHealth.error
+    ? t("models.health.unavailable")
+    : modelHealth.loading
+      ? t("models.health.loading")
+      : null;
+  const revision = resource.data?.revision;
+  const editModel = useCallback(
+    (model: ModelRule) => {
+      if (revision !== undefined) setEditor({ model, revision });
+    },
+    [revision],
+  );
+  const actionsDisabled = bulkBusy || busy;
   const columns = useMemo(
     () =>
-      modelColumns({
-        totalAccounts,
-        locks,
-        health: modelHealth.byModel,
-        sparks,
-        outputProbes,
-        onDetails: (model) => setDetailsId(model.id),
-        onEdit: (model) => {
-          setEditorRevision(resource.data?.revision ?? null);
-          setEditing(model);
+      modelColumns(
+        {
+          totalAccounts,
+          locksByModel,
+          health: modelHealth.byModel,
+          healthState,
+          sparks,
+          outputProbes,
+          onDetails: (model) => setDetailsId(model.id),
+          onEdit: editModel,
+          onDelete: (model) => {
+            if (revision !== undefined) setDeleting({ model, revision });
+            setError(null);
+          },
+          actionsDisabled,
         },
-        onDelete: (model) => {
-          setDeleting(model);
-          setError(null);
-        },
-        // Row-level edit/delete stay disabled while a batch runs; the list itself stays
-        // scrollable and readable, which is the whole point of showing progress.
-        actionsDisabled: bulkBusy,
-      }),
+        t,
+      ),
     [
       totalAccounts,
-      locks,
-      resource.data?.revision,
-      bulkBusy,
+      locksByModel,
+      revision,
+      actionsDisabled,
       modelHealth.byModel,
+      healthState,
       sparks,
       outputProbes,
+      editModel,
+      t,
     ],
   );
-  const { hidden, toggle: toggleColumn } = useColumnVisibility();
-  const visibleColumns = columns.filter((column) => !hidden.includes(column.id as ColumnKey));
-  const ordered = useMemo(() => sortedRows(rows ?? [], columns, sort), [rows, columns, sort]);
-  const toggleSort = (columnId: string) => {
-    const column = columns.find((candidate) => candidate.id === columnId);
-    setSort((old) => {
-      if (old?.id !== columnId) return { id: columnId, desc: column?.sortDescFirst === true };
-      return old.desc ? null : { id: columnId, desc: true };
-    });
-  };
+  const visibleColumns = useMemo(
+    () => columns.filter((column) => !hidden.includes(column.id as ColumnKey)),
+    [columns, hidden],
+  );
+  const ordered = useMemo(() => sortedRows(rows, sort), [rows, sort]);
+  const toggleSort = useCallback((columnId: string) => {
+    const descFirst = columnId === "context" || columnId === "output";
+    setSort((old) =>
+      old?.id === columnId && old.desc !== descFirst ? null : nextSort(old, columnId, descFirst),
+    );
+  }, []);
   const resetView = () => {
     setQuery("");
     setFilter(emptyFilter);
@@ -1411,9 +1646,22 @@ export function Models() {
   const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
-  const bulkTargets = (resource.data?.models ?? []).filter((model) => selected.has(model.id));
-  const bulkRunnable = bulkTargets.filter((model) => !legacyScope(model));
+  const bulkTargets = useMemo(
+    () => (selected.size ? models.filter((model) => selected.has(model.id)) : noModels),
+    [models, selected],
+  );
+  const bulkRunnable = useMemo(
+    () => bulkTargets.filter((model) => !legacyScope(model)),
+    [bulkTargets],
+  );
   const bulkSkipped = bulkTargets.length - bulkRunnable.length;
+  const hiddenCount = useMemo(
+    () =>
+      filtering && bulkTargets.length
+        ? bulkTargets.length - rows.reduce((count, row) => count + Number(selected.has(row.id)), 0)
+        : 0,
+    [bulkTargets, filtering, rows, selected],
+  );
   const openBulk = (action: BulkAction) => {
     setBulkAction(action);
     setBulkError(null);
@@ -1481,11 +1729,41 @@ export function Models() {
     setBulkAction(null);
     setBulkProgress(null);
   };
-  const catalog = rows ?? [];
+  const guard = (key: "model_guard" | "model_capability_guard") => {
+    const enabled = resource.data?.[key];
+    const catalog = key === "model_guard";
+    const locked =
+      resource.data?.[catalog ? "model_guard_locked" : "model_capability_guard_locked"];
+    const state = t(
+      enabled === undefined
+        ? "models.cap.unknown"
+        : enabled
+          ? "models.guard.on"
+          : "models.guard.off",
+    );
+    return (
+      <label className={css.switchLine}>
+        <Switch
+          label={t(catalog ? "models.guard.catalog" : "models.guard.capability")}
+          checked={enabled === true}
+          disabled={actionsDisabled || enabled === undefined || locked}
+          onChange={(next) => toggleGuard(key, next)}
+        />
+        <span>
+          {t(catalog ? "models.guard.catalogState" : "models.guard.capabilityState", { state })}
+        </span>
+        {locked && <small className={css.muted}>{t("models.guard.locked")}</small>}
+      </label>
+    );
+  };
+  const scanning = scan?.status === "running";
+  const probing = rateJob.job?.status === "running";
+  const count = filtering
+    ? t("models.matches", { count: rows.length, total: models.length })
+    : t("models.count", { count: models.length });
   return (
     <Page
-      title="模型路由"
-      description="独立映射模型名称，并明确每条路由的账号或区域边界。"
+      title={t("nav.models")}
       actions={
         <>
           <Button
@@ -1494,40 +1772,19 @@ export function Models() {
               clearToasts();
               resource.reload();
               credentials.reload();
+              diagnostic.reload();
+              if (showHealth) modelHealth.reload();
             }}
           >
-            刷新目录
-          </Button>
-          <Button
-            icon={<RefreshIcon spinning={rateJob.job?.status === "running"} />}
-            disabled={rateJob.job?.status === "running"}
-            onClick={() => rateJob.start()}
-            title="后台任务：对目录声明 0x 的模型逐产品发起一次 ≈8K token 对话；有扣费即为实测计费，未扣费才是真 0 倍率"
-          >
-            {rateJob.job?.status === "running"
-              ? `检测中 ${rateJob.job.completed}/${rateJob.job.total}`
-              : "一键检测倍率"}
-          </Button>
-          <Button
-            icon={<RefreshIcon spinning={scanBusy || scan?.status === "running"} />}
-            disabled={scanBusy || scan?.status === "running"}
-            onClick={startScan}
-            title="逐个账号刷新目录，仅由你手动触发；单账号失败时保留其旧目录"
-          >
-            {scan?.status === "running"
-              ? `扫描中 ${scan.completed}/${scan.total}`
-              : "扫描全部账号模型"}
+            {t("models.refresh")}
           </Button>
           <Button
             variant="primary"
             icon="plus"
-            disabled={!resource.data}
-            onClick={() => {
-              setEditorRevision(resource.data?.revision ?? null);
-              setCreating(true);
-            }}
+            disabled={!resource.data || actionsDisabled}
+            onClick={() => editModel(emptyRule)}
           >
-            新增模型
+            {t("models.add")}
           </Button>
         </>
       }
@@ -1543,9 +1800,16 @@ export function Models() {
         message={resource.error}
         retry={{ label: t("common.retry"), onClick: resource.reload }}
       />
-      <ErrorNotice message={rateJob.error} />
-      {rateJob.job?.status === "running" && (
-        <JobBanner title={rateProbeTitle(rateJob.job)} job={rateJob.job} describe={describeProbe} />
+      {!deleting && <ErrorNotice message={error} />}
+      {!editor && <ErrorNotice message={rateJob.error} />}
+      {probing && rateJob.job && (
+        <JobBanner
+          title={rateProbeTitle(rateJob.job)}
+          job={rateJob.job}
+          preparingLabel={t("models.probe.preparing")}
+          runningPrefix=""
+          describe={describeProbe}
+        />
       )}
       <ErrorNotice
         message={credentials.error}
@@ -1558,208 +1822,252 @@ export function Models() {
           {bulkNotice}
         </p>
       )}
-      {scan?.status === "running" && (
-        <ProgressBanner title="扫描全部账号模型" completed={scan.completed} total={scan.total}>
+      {scanning && (
+        <ProgressBanner title={t("models.scan")} completed={scan.completed} total={scan.total}>
           <small>{scanSummary(scan)}</small>
         </ProgressBanner>
       )}
-      <Panel
-        title="模型目录"
-        hint={
-          resource.data
-            ? filtering
-              ? `命中 ${catalog.length} / ${resource.data.models.length} 个模型`
-              : `${resource.data.models.length} 个模型`
-            : undefined
-        }
-      >
-        <Toolbar gap="2">
-          <Input
+      <section className={css.workbench} aria-label={t("models.catalog")}>
+        <div className={css.filters}>
+          <SearchInput
             className={css.search}
-            aria-label="搜索模型"
-            placeholder="搜索 ID、名称、描述、厂商，支持空格分隔多关键词…"
+            aria-label={t("models.search")}
+            placeholder={t("models.searchHint")}
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={setQuery}
           />
-          <div className={css.filterField}>
-            <Select
-              label="筛选区域"
-              value={filter.region}
-              onChange={(value) => setFilter({ ...filter, region: value })}
+          <Select
+            label={t("models.filter.status")}
+            value={filter.status}
+            onChange={(status) => setFilter({ ...filter, status })}
+          >
+            <option value="">{t("models.filter.allStatus")}</option>
+            <option value="unavailable">{t("models.avail.none")}</option>
+            <option value="available">{t("models.filter.available")}</option>
+            <option value="disabled">{t("models.avail.disabled")}</option>
+            <option value="unknown">{t("models.avail.unknown")}</option>
+          </Select>
+          <Select
+            label={t("models.filter.region")}
+            value={filter.region}
+            onChange={(region) => setFilter({ ...filter, region })}
+          >
+            <option value="">{t("models.filter.allRegions")}</option>
+            <option value="auto">{t("models.editor.auto")}</option>
+            <option value="cn">{t("models.region.cn")}</option>
+            <option value="intl">{t("models.region.intl")}</option>
+          </Select>
+          <Select
+            label={t("models.filter.capability")}
+            value={filter.capability}
+            onChange={(capability) => setFilter({ ...filter, capability })}
+          >
+            <option value="">{t("models.filter.allCapabilities")}</option>
+            <option value="media_image">{t("models.filter.image")}</option>
+            <option value="media_video">{t("models.filter.video")}</option>
+            <option value="images">{t("models.filter.vision")}</option>
+            <option value="tools">{t("models.filter.tools")}</option>
+            <option value="reasoning">{t("models.filter.reasoning")}</option>
+            <option value="embedding">{t("models.embedding")}</option>
+            <option value="rerank">{t("models.rerank")}</option>
+          </Select>
+          <Button
+            icon="chevron"
+            aria-expanded={moreFilters}
+            aria-controls={filtersId}
+            onClick={() => setMoreFilters(!moreFilters)}
+          >
+            {t("models.filter.more")}
+            {extraCount > 0 && ` (${extraCount})`}
+          </Button>
+        </div>
+        <div id={filtersId} className={css.extraFilters} hidden={!moreFilters}>
+          <Select
+            label={t("models.filter.effort")}
+            value={filter.effort}
+            onChange={(effort) => setFilter({ ...filter, effort })}
+          >
+            <option value="">{t("models.filter.allEfforts")}</option>
+            <option value="off">{t("models.filter.off")}</option>
+            {EFFORT_FILTERS.map((value) => (
+              <option key={value} value={value}>
+                {value}
+              </option>
+            ))}
+          </Select>
+          <Select
+            label={t("models.filter.price")}
+            value={filter.price}
+            onChange={(price) => setFilter({ ...filter, price })}
+          >
+            <option value="">{t("models.filter.allPrices")}</option>
+            <option value="free">{t("models.filter.free")}</option>
+            <option value="paid">{t("models.filter.paid")}</option>
+          </Select>
+        </div>
+        <Toolbar split>
+          <Cluster gap="2">
+            {resource.data && (
+              <span className={css.count} role="status">
+                {count}
+              </span>
+            )}
+            {(filtering || sort) && (
+              <Button size="sm" variant="ghost" onClick={resetView}>
+                {t("models.filter.reset")}
+              </Button>
+            )}
+            <ColumnMenu
+              label={t("models.col.toggle")}
+              columns={columns.filter((column): column is ModelColumn & { id: ColumnKey } =>
+                COLUMN_KEYS.includes(column.id as ColumnKey),
+              )}
+              hidden={hidden}
+              onToggle={(id) => {
+                if (sort?.id === id) setSort(null);
+                toggleColumn(id);
+              }}
+            />
+          </Cluster>
+          {narrow && (
+            <Button
+              size="sm"
+              className={css.toolsToggle}
+              icon="chevron"
+              aria-expanded={toolsOpen}
+              onClick={() => setToolsOpen(!toolsOpen)}
             >
-              <option value="">全部区域</option>
-              <option value="auto">自动选择</option>
-              <option value="cn">中国大陆</option>
-              <option value="intl">国际</option>
-            </Select>
-          </div>
-          <div className={css.filterField}>
-            <Select
-              label="筛选能力"
-              value={filter.capability}
-              onChange={(value) => setFilter({ ...filter, capability: value })}
-            >
-              <option value="">全部能力</option>
-              <option value="media_image">图片生成 / 编辑</option>
-              <option value="media_video">视频生成</option>
-              <option value="images">支持视觉</option>
-              <option value="tools">支持工具</option>
-              <option value="reasoning">支持思考</option>
-            </Select>
-          </div>
-          <div className={css.filterField}>
-            <Select
-              label="筛选思考"
-              value={filter.effort}
-              onChange={(value) => setFilter({ ...filter, effort: value })}
-            >
-              <option value="">全部档位</option>
-              <option value="off">可关闭思考</option>
-              {EFFORT_FILTERS.map((value) => (
-                <option key={value} value={value}>
-                  {value}
-                </option>
-              ))}
-            </Select>
-          </div>
-          <div className={css.filterField}>
-            <Select
-              label="筛选价格"
-              value={filter.price}
-              onChange={(value) => setFilter({ ...filter, price: value })}
-            >
-              <option value="">全部价格</option>
-              <option value="free">限时免费</option>
-              <option value="paid">收费</option>
-            </Select>
-          </div>
-          {(filtering || sort) && (
-            <Button size="sm" onClick={resetView}>
-              重置
+              {t("models.tools")}
             </Button>
           )}
-          <ColumnMenu
-            label={t("models.col.toggle")}
-            columns={columns
-              .filter(
-                (column): column is ModelColumn & { id: ColumnKey } =>
-                  column.optional === true && COLUMN_KEYS.includes(column.id as ColumnKey),
-              )
-              .map(({ id, header }) => ({ id: id as ColumnKey, header }))}
-            hidden={hidden}
-            onToggle={toggleColumn}
-          />
+          {showTools && (
+            <Cluster gap="2">
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<RefreshIcon spinning={scanBusy || scanning} />}
+                aria-label={scanning ? undefined : t("models.scan")}
+                disabled={scanBusy || scanning}
+                onClick={startScan}
+                title={t("models.scanHint")}
+              >
+                {scanning
+                  ? t("models.scanning", { done: scan.completed, total: scan.total })
+                  : t("models.scanShort")}
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={probing ? <RefreshIcon spinning /> : "coin"}
+                aria-haspopup="dialog"
+                aria-label={probing ? undefined : t("models.probe.all")}
+                disabled={probing || rateJob.submitting}
+                onClick={() => rateJob.request("all")}
+              >
+                {probing && rateJob.job
+                  ? t("models.probe.running", {
+                      done: rateJob.job.completed,
+                      total: rateJob.job.total,
+                    })
+                  : t("models.probe.short")}
+                {!probing && <small className={css.risk}>{t("models.probe.risk")}</small>}
+              </Button>
+            </Cluster>
+          )}
         </Toolbar>
-        <Toolbar gap="3">
-          <label className={css.switchLine}>
-            <Switch
-              label="表外模型拦截"
-              checked={resource.data?.model_guard !== false}
-              disabled={busy || !resource.data || resource.data.model_guard_locked === true}
-              onChange={(next) => toggleGuard("model_guard", next)}
-            />
-            <span>表外拦截：{resource.data?.model_guard === false ? "关闭" : "开启"}</span>
-          </label>
-          <label className={css.switchLine}>
-            <Switch
-              label="模型能力预检"
-              checked={resource.data?.model_capability_guard !== false}
-              disabled={
-                busy ||
-                !resource.data ||
-                resource.data.model_capability_guard === undefined ||
-                resource.data.model_capability_guard_locked === true
-              }
-              onChange={(next) => toggleGuard("model_capability_guard", next)}
-            />
-            <span>
-              能力预检：
-              {resource.data?.model_capability_guard === undefined
-                ? "未知"
-                : resource.data.model_capability_guard
-                  ? "开启"
-                  : "关闭"}
-            </span>
-          </label>
-        </Toolbar>
-        <p className={css.note}>{t("models.select.scope", { count: catalog.length })}</p>
-        {/* Say where the sparklines stop: a row without one means "not loaded",
-            not "no traffic", and the two must not be confused. */}
-        {sparkKeys.length > 0 && (
-          <p className={css.note}>{t("models.health.partial", { count: SPARKLINE_LIMIT })}</p>
+        {showTools && resource.data && (
+          <section className={css.catalogTools} aria-label={t("models.guard.title")}>
+            <div className={css.policyHeading}>
+              <strong>{t("models.guard.title")}</strong>
+              <small className={css.muted}>{t("models.guard.scope")}</small>
+            </div>
+            {guard("model_guard")}
+            {guard("model_capability_guard")}
+          </section>
         )}
-        {catalog.length ? (
-          <Table
-            className={css.catalog}
-            label="模型目录"
-            columns={visibleColumns}
-            rows={ordered}
-            rowKey={(model) => model.id}
-            sort={sort}
-            onSort={toggleSort}
-            sortName={(label, direction) =>
-              direction === "ascending"
-                ? `${label}（升序）`
-                : direction === "descending"
-                  ? `${label}（降序）`
-                  : label
-            }
-            selection={{
-              selected,
-              onChange: setSelected,
-              rowLabel: (model) => t("models.select.row", { name: model.public_id }),
-              selectAllLabel: t("models.select.all"),
-            }}
-          />
-        ) : resource.error || !resource.data ? null : (
-          <Empty
-            title={query ? "没有匹配的模型" : "模型目录为空"}
-            tone={filtering ? "filtered" : "initial"}
-            action={
-              filtering ? (
-                <Button onClick={resetView}>{t("common.clearFilters")}</Button>
-              ) : undefined
-            }
-          >
-            可新增模型映射，或添加凭证以同步目录。
-          </Empty>
-        )}
-      </Panel>
-      {/* Portalled: the page shell's enter animation sets a transform, which would turn
-          position:fixed into a containing block and pin this bar to the page, not the
-          viewport — measured 99px of overflow at the bottom on a 390px viewport. */}
-      {selected.size > 0 &&
-        createPortal(
+        {bulkTargets.length > 0 && (
           <div className={css.bulkBar} role="region" aria-label={t("models.bulk.region")}>
-            <span className={css.bulkCount}>{selected.size}</span>
-            <span className={css.bulkDivider} aria-hidden="true" />
-            <Button size="sm" disabled={bulkBusy} onClick={() => setSelected(new Set<string>())}>
+            <span className={css.bulkCount} aria-live="polite">
+              {t("models.selected")} <strong>{bulkTargets.length}</strong>
+            </span>
+            {hiddenCount > 0 && <small>{t("models.hiddenSelected", { count: hiddenCount })}</small>}
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={bulkBusy}
+              onClick={() => setSelected(new Set<string>())}
+            >
               {t("models.bulk.clear")}
             </Button>
-            <span className={css.bulkDivider} aria-hidden="true" />
             <Cluster gap="2">
-              <Button size="sm" disabled={bulkBusy} onClick={() => openBulk("enable")}>
+              <Button size="sm" disabled={actionsDisabled} onClick={() => openBulk("enable")}>
                 {t("models.bulk.enable")}
               </Button>
               <Button
                 size="sm"
                 variant="danger"
-                disabled={bulkBusy}
+                disabled={actionsDisabled}
                 onClick={() => openBulk("disable")}
               >
                 {t("models.bulk.disable")}
               </Button>
             </Cluster>
-          </div>,
-          document.body,
+          </div>
         )}
+        {rows.length ? (
+          <CatalogTable
+            rows={ordered}
+            columns={visibleColumns}
+            selected={selected}
+            onChange={setSelected}
+            sort={sort}
+            onSort={toggleSort}
+          />
+        ) : resource.error || !resource.data ? null : (
+          <Empty
+            title={t(filtering ? "models.noMatch" : "models.empty")}
+            tone={filtering ? "filtered" : "initial"}
+            action={
+              filtering ? (
+                <Button onClick={resetView}>{t("common.clearFilters")}</Button>
+              ) : (
+                <ConsoleLink href="/dashboard/routing?section=credentials">
+                  {t("models.accounts")}
+                </ConsoleLink>
+              )
+            }
+          >
+            {t(filtering ? "models.noMatchHint" : "models.emptyHint")}
+          </Empty>
+        )}
+        {sparkKeys.length > 0 && rows.length > SPARKLINE_LIMIT && (
+          <p className={css.note}>{t("models.health.partial", { count: SPARKLINE_LIMIT })}</p>
+        )}
+      </section>
       <DrawerPresence>
         {detailed && (
           <Drawer
-            title={`模型详情 · ${detailed.public_id}`}
+            title={`${t("models.details")} · ${detailed.public_id}`}
             closeLabel={t("common.closeDrawer")}
             onClose={() => setDetailsId(null)}
+            footer={
+              <Button
+                variant="primary"
+                disabled={actionsDisabled}
+                onClick={() => editModel(detailed)}
+              >
+                {t("models.edit")}
+              </Button>
+            }
           >
+            <RouteFacts
+              model={detailed}
+              locks={locksByModel.get(detailed.id) ?? noLocks}
+              probe={
+                outputProbes[detailed.public_id] ??
+                outputProbes[detailed.upstream_id ?? detailed.id]
+              }
+            />
             <ModelMetadata model={detailed} totalAccounts={totalAccounts} />
           </Drawer>
         )}
@@ -1806,7 +2114,9 @@ export function Models() {
                     <Badge tone="warn">{t("models.bulk.noAccounts")}</Badge>
                   ) : (
                     <Badge tone="neutral">
-                      {model.region ? profileLabel(model.region) : t("models.bulk.auto")}
+                      {model.profile || model.region
+                        ? profileLabel(model.profile || model.region)
+                        : t("models.bulk.auto")}
                     </Badge>
                   )}
                 </li>
@@ -1866,33 +2176,79 @@ export function Models() {
         )}
       </DrawerPresence>
       <DrawerPresence>
-        {(editing || creating) && resource.data && (
+        {editor && (
           <ModelEditor
-            model={editing ?? emptyRule}
-            creating={creating}
-            models={resource.data.models}
+            model={editor.model}
+            creating={editor.model === emptyRule}
+            models={models}
             credentials={credentials.data}
-            revision={editorRevision ?? resource.data.revision}
-            onClose={() => {
-              setEditing(null);
-              setCreating(false);
-              setEditorRevision(null);
-            }}
+            revision={editor.revision}
+            onClose={() => setEditor(null)}
             onSaved={resource.reload}
             rateProbe={rateJob}
           />
         )}
       </DrawerPresence>
       <DrawerPresence>
+        {rateJob.target && (
+          <Dialog
+            title={t(
+              rateJob.target === "all" ? "models.probe.confirmAll" : "models.probe.confirmOne",
+            )}
+            closeLabel={t("models.probe.close")}
+            onClose={rateJob.cancel}
+            dismissDisabled={rateJob.submitting}
+            footer={
+              <>
+                <Button disabled={rateJob.submitting} onClick={rateJob.cancel}>
+                  {t("common.cancel")}
+                </Button>
+                <Button
+                  variant="primary"
+                  disabled={rateJob.submitting || rateJob.job?.status === "running"}
+                  onClick={rateJob.confirm}
+                >
+                  {rateJob.submitting
+                    ? t("models.probe.sending")
+                    : rateJob.job?.status === "running"
+                      ? t("models.probe.busy")
+                      : t("models.probe.start")}
+                </Button>
+              </>
+            }
+          >
+            <p className={css.note}>
+              {rateJob.target === "all"
+                ? t("models.probe.allImpact")
+                : t("models.probe.oneImpact", {
+                    model: rateJob.target.upstream_id ?? rateJob.target.id,
+                  })}
+            </p>
+            <p className={css.warning}>
+              <strong>{t("models.probe.cost")}</strong> {t("models.probe.reference")}
+            </p>
+          </Dialog>
+        )}
+      </DrawerPresence>
+      <DrawerPresence>
         {deleting && resource.data && (
           <Dialog
-            title="删除自建模型"
+            title={t("models.deleteTitle")}
             closeLabel={t("common.closeDrawer")}
-            onClose={() => setDeleting(null)}
+            onClose={() => {
+              setDeleting(null);
+              setError(null);
+            }}
             dismissDisabled={busy}
             footer={
               <>
-                <Button disabled={busy} onClick={() => setDeleting(null)}>
+                <Button
+                  disabled={busy}
+                  onClick={() => {
+                    setDeleting(null);
+                    setError(null);
+                  }}
+                >
                   {t("common.cancel")}
                 </Button>
                 <Button
@@ -1902,12 +2258,12 @@ export function Models() {
                     setBusy(true);
                     setError(null);
                     void api
-                      .delete(`/models/${encodeURIComponent(deleting.id)}`, {
-                        data: { revision: resource.data!.revision },
+                      .delete(`/models/${encodeURIComponent(deleting.model.id)}`, {
+                        data: { revision: deleting.revision },
                       })
                       .then((response) => {
                         if (object(response.data).ok !== true)
-                          throw new Error("后端未确认删除，请刷新后核验");
+                          throw new Error(t("models.deleteFailed"));
                         setDeleting(null);
                         resource.reload();
                       })
@@ -1915,13 +2271,13 @@ export function Models() {
                       .finally(() => setBusy(false));
                   }}
                 >
-                  {busy ? "正在删除…" : "确认删除模型"}
+                  {t(busy ? "models.deleting" : "models.confirmDelete")}
                 </Button>
               </>
             }
           >
             <p className={css.warning}>
-              删除 {deleting.public_id} 的本地路由。不会删除上游模型、账号或历史统计。
+              {t("models.deleteImpact", { id: deleting.model.public_id })}
             </p>
             <ErrorNotice message={error} />
           </Dialog>

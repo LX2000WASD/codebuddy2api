@@ -94,7 +94,7 @@ test.describe("narrow layout", () => {
     const menus = page.getByRole("button", { name: /更多/ });
     await expect(menus.first()).toBeVisible();
     await menus.nth((await menus.count()) - 1).click();
-    const menu = page.locator("[role=menu]").first();
+    const menu = page.getByRole("group", { name: /^更多 / });
     await expect(menu).toBeVisible();
     const box = await menu.boundingBox();
     expect(box).not.toBeNull();

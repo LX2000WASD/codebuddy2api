@@ -149,9 +149,7 @@ async function experienceAPI(page: Page) {
   return calls;
 }
 
-test("glass workspace folds, creates a scoped model and keeps dialogs isolated", async ({
-  page,
-}) => {
+test("sidebar folds, scoped model creation and isolated dialogs", async ({ page }) => {
   const calls = await experienceAPI(page);
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -171,7 +169,10 @@ test("glass workspace folds, creates a scoped model and keeps dialogs isolated",
   expect(await page.evaluate(() => scrollY)).toBe(before);
   await expect(opener).toBeFocused();
   await page.getByRole("button", { name: "收起侧栏" }).click();
-  await expect(page.locator("aside")).toHaveCSS("width", "76px");
+  await expect(page.getByRole("button", { name: "展开侧栏" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
   await page.reload();
   await expect(page.getByRole("button", { name: "展开侧栏" })).toBeVisible();
   await page.getByRole("button", { name: "新增模型" }).click();
@@ -204,7 +205,7 @@ test("glass workspace folds, creates a scoped model and keeps dialogs isolated",
   expect(errors).toEqual([]);
 });
 
-test("daily range uses hourly points, with desktop and mobile glass layouts", async ({ page }) => {
+test("daily range uses hourly points on desktop and mobile", async ({ page }) => {
   await experienceAPI(page);
   await page.goto("/dashboard");
   await choose(page.getByLabel("统计时间范围"), "1");
@@ -212,8 +213,11 @@ test("daily range uses hourly points, with desktop and mobile glass layouts", as
     page.getByRole("img", { name: "按小时用量趋势" }).locator('[data-series="requests"] circle'),
   ).toHaveCount(24);
   await page.getByRole("button", { name: "收起侧栏" }).click();
-  await expect(page.locator("aside")).toHaveCSS("width", "76px");
-  await page.screenshot({ path: "test-results/glass-overview-hourly.png" });
+  await expect(page.getByRole("button", { name: "展开侧栏" })).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  await page.screenshot({ path: "test-results/overview-hourly.png" });
   await choose(page.getByLabel("统计粒度"), "day");
   await expect(
     page.getByRole("img", { name: "按日用量趋势" }).locator('[data-series="requests"] circle'),
@@ -225,9 +229,10 @@ test("daily range uses hourly points, with desktop and mobile glass layouts", as
   await page.screenshot({ path: "test-results/glass-overview-mobile.png" });
   // Below 900px the navigation is a drawer: no rail in the page flow, and the only way
   // in is the header button, which opens a modal sheet with the same destinations.
-  await expect(page.getByRole("link", { name: "路由与账号", exact: true })).toHaveCount(0);
+  const nav = page.getByRole("navigation", { name: "主导航" });
+  await expect(nav).toHaveCount(0);
   await page.getByRole("button", { name: "打开导航" }).click();
-  await page.getByRole("link", { name: "路由与账号", exact: true }).click();
+  await nav.getByRole("link", { name: "模型路由", exact: true }).click();
   await page.getByRole("button", { name: "新增模型" }).click();
   await page.getByRole("radio", { name: /指定账号/ }).check();
   const dialog = page.getByRole("dialog");

@@ -1,166 +1,287 @@
 @use "./design/breakpoints.scss" as bp;
 
-/* The model-routing page group: pages/Models.tsx, modelMetadata.tsx, modelRates.tsx.
- *
- * Everything structural comes from web/src/ui — Table for the catalog, Segmented/Field/
- * Input/Select/Switch for the filter bar, Drawer/Dialog for the editor, Panel/Badge for
- * the sections. What is left here is the copy rhythm (notes, muted lines, warnings) and
- * the few layouts that belong to this page only (the metadata dl, the editor's
- * fieldsets, the bulk bar, the column-visibility popover).
- *
- * Contract §3.1: no colour, font-size or spacing literal — every value below is a token
- * from theme.scss or design/base.scss. */
-
-/* ── Copy ───────────────────────────────────────────────────────────────────── */
-.note {
-  margin: 0;
+.workbench {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
   min-width: 0;
+  container: routes / inline-size;
+}
+
+.filters,
+.extraFilters:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(var(--grid-min-md), 1fr) repeat(
+      3,
+      minmax(0, var(--grid-min-sm))
+    ) auto;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.filters .search {
+  min-height: var(--control-h-md);
+  min-width: 0;
+}
+
+.filters > button[aria-controls]:not([role]) > svg {
+  transition: transform var(--duration-standard) var(--ease-standard);
+}
+
+.toolsToggle[aria-expanded="true"] > svg,
+.filters > button[aria-expanded="true"]:not([role]) > svg {
+  transform: rotate(180deg);
+}
+
+.extraFilters:not([hidden]) {
+  grid-template-columns: repeat(2, minmax(0, var(--grid-min-md)));
+}
+
+@container routes (max-width: 50rem) {
+  .filters {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .filters .search {
+    grid-column: 1 / -1;
+  }
+}
+
+@container routes (max-width: 36rem) {
+  .filters,
+  .extraFilters:not([hidden]) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.count,
+.bulkCount,
+.specNum {
+  color: var(--text);
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+}
+
+.count,
+.muted,
+.note,
+.mono,
+.risk,
+.capabilities small,
+.scope small {
+  font-size: var(--fs-13);
+  line-height: var(--lh-base);
   color: var(--text-muted);
-  font-size: var(--fs-12);
-  line-height: var(--lh-base);
   overflow-wrap: anywhere;
 }
 
-.muted {
-  display: block;
-  min-width: 0;
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-  overflow-wrap: anywhere;
-}
-
+.note,
+.muted,
 .mono {
   display: block;
   min-width: 0;
-  color: var(--text-subtle);
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-  overflow-wrap: anywhere;
+  margin: 0;
 }
 
-.warning {
+.mono {
+  font-family: var(--font-mono);
+  font-size: var(--fs-12);
+}
+
+.risk,
+.probeClamped {
+  color: var(--warning-fg);
+}
+
+.risk {
+  font-size: var(--fs-12);
+}
+
+.warning,
+.successNotice {
   margin: 0;
   padding: var(--space-3) var(--space-4);
   color: var(--warning-fg);
   background: var(--warning-bg);
   border: var(--hairline) solid var(--warning-border);
   border-radius: var(--radius-block);
-  font-size: var(--fs-12);
+  font-size: var(--fs-13);
   line-height: var(--lh-base);
   overflow-wrap: anywhere;
 }
 
 .successNotice {
-  margin: 0;
-  padding: var(--space-3) var(--space-4);
   color: var(--success-fg);
   background: var(--success-bg);
-  border: var(--hairline) solid var(--success-border);
-  border-radius: var(--radius-block);
-  font-size: var(--fs-12);
+  border-color: var(--success-border);
+}
+
+.catalogTools,
+.bulkBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  min-width: 0;
+}
+
+.catalogTools {
+  justify-content: flex-start;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-sunken);
+  border-radius: var(--radius-control);
+}
+
+.policyHeading {
+  margin-inline-end: auto;
+  font-size: var(--fs-13);
+}
+
+.policyHeading strong {
+  font-weight: var(--fw-strong);
+}
+
+.switchLine,
+.check,
+.modeOption,
+.choice,
+.menuItem {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: var(--control-h-md);
+  overflow-wrap: anywhere;
+  line-height: var(--lh-base);
+  cursor: pointer;
+}
+
+.switchLine {
+  color: var(--text-muted);
+  font-size: var(--fs-13);
+}
+
+.switchLine:has(:disabled) {
+  cursor: not-allowed;
+}
+
+/* The projection belongs to the column picker, never a CSS breakpoint. Keep all
+   requested columns in one scroll region with no pinned buttons over the data. */
+.catalog {
+  min-width: 0;
+}
+
+.catalog table {
+  table-layout: fixed;
+  min-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+
+.catalog table:has(th:nth-child(8)) {
+  min-width: 50rem;
+}
+
+.catalog table:has(th:nth-child(9)) {
+  min-width: 57rem;
+}
+
+.catalog table:has(th:nth-child(10)) {
+  min-width: 64rem;
+}
+
+.catalog th,
+.catalog td {
+  padding-inline: var(--space-2);
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.catalog th:first-child {
+  width: var(--control-h-lg);
+}
+
+.catalog th.idCell {
+  width: 25%;
+}
+
+.catalog th button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.catalog [data-clip] {
+  max-width: none;
+  overflow: visible;
+  white-space: normal;
+}
+
+.catalog [data-clip] > * > :first-child {
+  overflow: visible;
+}
+
+.catalog [data-clip] small {
+  margin-inline-start: 0;
+}
+
+.identity,
+.capabilities,
+.scope {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  min-width: 0;
   line-height: var(--lh-base);
   overflow-wrap: anywhere;
 }
 
-/* ── Filter bar ─────────────────────────────────────────────────────────────── */
-/* The search field takes the free space of a wrapping toolbar but never shrinks below
-   the token width that keeps its placeholder readable (P2-4 measured 59px for 132px). */
-.search {
-  flex: 1 1 var(--grid-min-md);
-  min-width: var(--control-min-w);
-}
-
-/* One filter control. A Select's trigger is width:100%, so it fills whatever box it is
-   given: that box is this one. Inline while there is room; full width on a phone, where
-   two 148px triggers side by side would only truncate their labels. */
-.filterField {
-  flex: 1 1 var(--grid-min-sm);
-  min-width: var(--control-min-w);
-}
-
-@include bp.md-down {
-  .search,
-  .filterField {
-    flex-basis: 100%;
-  }
-}
-
-/* The visibility trigger's positioning anchor; the popover itself is fixed. */
-.menuAnchor {
-  display: inline-flex;
-  min-width: 0;
-}
-
-/* ── Cells ──────────────────────────────────────────────────────────────────── */
-/* One line per table cell. ui/Table clips every data cell to a single line (Table.module.scss
-   .clip) and keeps the row's actions out of the clip, so a rich cell has to fit on one line;
-   anything that does not fit belongs in the column's tooltip. In the card layout the same
-   content is a block again, where wrapping is the point. */
-.cellLine {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-/* The copy classes set display:block for stacked contexts; here they are inline words of the
-   same line. Two classes beat the single-class rule regardless of bundle order. */
-.cellLine > small {
-  display: inline;
-  min-width: 0;
-}
-
-@include bp.md-down {
-  .cellLine {
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
-}
-
-/* Identities are upstream ids as often as short names (us.anthropic.claude-…-v1:0). They
-   wrap instead of widening the table past its container (contract §3.2). */
 .modelName {
   min-width: 0;
+  max-width: 100%;
   color: var(--text);
-  font-size: var(--fs-12);
   font-weight: var(--fw-strong);
   overflow-wrap: anywhere;
 }
 
-/* Numbers read as one column across rows; the figure never wraps mid-digit. */
-.specNum {
-  color: var(--text);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
-  font-variant-numeric: tabular-nums;
-}
-
-/* An output-limit probe verdict next to the claimed window (modelRates.tsx). */
-.probeNote {
-  display: inline-flex;
+.cellLine,
+.rowActions,
+.probeNote,
+.probeNote strong {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  align-items: baseline;
   gap: var(--space-1);
   min-width: 0;
+  max-width: 100%;
+}
+
+.rowActions {
+  margin-inline-start: calc(-1 * var(--space-2));
+}
+
+.rowActions button[data-variant="ghost"]:not(:disabled) {
+  color: var(--accent-text-strong);
+}
+
+.rowActions button.remove[data-variant="ghost"]:not(:disabled) {
+  color: var(--danger-fg);
+}
+
+.rowActions button[data-variant="ghost"]:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: var(--space-1);
+}
+
+.probeNote {
   margin-top: var(--space-1);
 }
 
-.probeNote > strong {
-  font-size: var(--fs-11);
-  font-weight: var(--fw-strong);
+.probeNote strong,
+.probeNote small {
+  font-size: var(--fs-12);
   font-variant-numeric: tabular-nums;
-}
-
-.probeNote > small {
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-}
-
-.probeClamped {
-  color: var(--warning-fg);
 }
 
 .probeOk {
@@ -168,55 +289,135 @@
 }
 
 .probeMuted {
-  color: var(--text-subtle);
+  color: var(--text-muted);
 }
 
-/* ── Metadata (modelMetadata.tsx) ───────────────────────────────────────────── */
-/* A two-column definition list: label column hugs its text, value column takes the
-   rest and is the only one allowed to wrap. */
+@container routes (max-width: 48rem) {
+  .catalog th,
+  .catalog td {
+    padding-inline: var(--space-1);
+  }
+
+  .catalog th:first-child {
+    width: var(--control-h-md);
+  }
+
+  .catalog [data-tone] {
+    padding-inline: var(--space-1);
+  }
+}
+
+/* Phone cards lead with the actionable ID, then the same fields as the table. */
+@include bp.md-down {
+  .catalog li {
+    position: relative;
+  }
+
+  .catalog li > div:first-child {
+    position: absolute;
+    inset-inline-end: var(--space-3);
+    top: var(--space-3);
+  }
+
+  .catalog li [data-column="id"] {
+    grid-template-columns: minmax(0, 1fr);
+    padding-inline-end: var(--space-8);
+    padding-bottom: var(--space-2);
+    border-bottom: var(--hairline) solid var(--line);
+  }
+
+  .catalog li [data-column="id"] dt {
+    @include bp.visually-hidden;
+  }
+
+  .catalog .modelName {
+    font-size: var(--fs-15);
+  }
+
+  .workbench button[data-size="sm"],
+  .menuItem,
+  .modeOption,
+  .switchLine,
+  .check {
+    min-height: var(--control-h-touch);
+  }
+}
+
+/* Drawers: one flat group per concern. */
+.detailSection,
+.formStack,
+.formGroup {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.detailSection + .detailSection {
+  border-top: var(--hairline) solid var(--line);
+  padding-top: var(--space-4);
+}
+
+.detailSection h3,
+.declaration > h3,
+.formGroup > legend,
+.routeOptions > summary {
+  margin: 0;
+  padding: 0;
+  color: var(--text);
+  font-size: var(--fs-15);
+  font-weight: var(--fw-strong);
+  line-height: var(--lh-base);
+  overflow-wrap: anywhere;
+}
+
 .metadataFields {
   display: grid;
-  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
-  gap: var(--space-1) var(--space-3);
+  grid-template-columns: minmax(0, 31%) minmax(0, 1fr);
+  gap: var(--space-2) var(--space-3);
   margin: 0;
   min-width: 0;
-  font-size: var(--fs-12);
+  font-size: var(--fs-13);
 }
 
-.metadataFields > dt {
+.metadataFields dt,
+.metadataFields dd {
+  margin: 0;
   min-width: 0;
-  color: var(--text-subtle);
   line-height: var(--lh-base);
   overflow-wrap: anywhere;
 }
 
-.metadataFields > dd {
-  min-width: 0;
-  margin: 0;
-  line-height: var(--lh-base);
-  overflow-wrap: anywhere;
+.metadataFields dt {
+  color: var(--text-muted);
 }
 
-@include bp.md-down {
-  .metadataFields {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--space-1);
-  }
-
-  .metadataFields > dd {
-    margin-bottom: var(--space-2);
-  }
+.metadataFields .metadataFields {
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
 }
 
-/* Raw upstream JSON: collapsed by default, and never allowed to widen the drawer. */
+.metadataFields dd > div + div {
+  margin-top: var(--space-2);
+}
+
+.lockList {
+  white-space: pre-line;
+}
+
 .rawData {
   min-width: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-13);
 }
 
-.rawData > summary {
-  color: var(--text-muted);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
+.rawData > summary,
+.routeOptions > summary {
+  padding-block: var(--space-2);
+  color: var(--accent-text-strong);
   cursor: pointer;
 }
 
@@ -227,27 +428,101 @@
   overflow: auto;
   color: var(--text-muted);
   background: var(--surface-sunken);
-  border: var(--hairline) solid var(--line);
   border-radius: var(--radius-block);
   font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  font-size: var(--fs-12);
   line-height: var(--lh-base);
 }
 
-/* ── Editor form ────────────────────────────────────────────────────────────── */
-/* The form's own fieldset keeps the grouping/disabling semantics but no browser chrome:
-   the fields inside bring their own spacing. */
 .formStack {
-  display: flex;
-  flex-direction: column;
   gap: var(--space-4);
-  min-width: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
+  container: editor / inline-size;
 }
 
-/* One candidate account in the routing preview. */
+.formGroup > legend {
+  margin-bottom: var(--space-2);
+}
+
+.formGroup .formGroup > legend {
+  font-size: var(--fs-13);
+}
+
+.formGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--grid-min-md)), 1fr));
+  align-items: start;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.modeGroup {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+}
+
+.modeOption {
+  gap: var(--space-1);
+  font-size: var(--fs-13);
+}
+
+.modeOption:has(:checked) {
+  color: var(--accent-text-strong);
+  font-weight: var(--fw-medium);
+}
+
+.modeOption input,
+.choice input,
+.check input,
+.menuItem input {
+  flex-shrink: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.choices {
+  display: flex;
+  flex-direction: column;
+  max-height: var(--listbox-max-height);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.choice,
+.candidate {
+  flex: none;
+  padding: var(--space-2);
+  border-bottom: var(--hairline) solid var(--line);
+}
+
+.choice > span,
+.candidate > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.choice:hover,
+.menuItem:hover {
+  background: var(--surface-hover);
+}
+
+.choice:has(:checked) {
+  background: var(--accent-subtle);
+}
+
+.choice strong,
+.candidate strong {
+  font-weight: var(--fw-medium);
+  overflow-wrap: anywhere;
+}
+
+.choice small {
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+}
+
 .candidate {
   display: flex;
   flex-wrap: wrap;
@@ -255,208 +530,79 @@
   justify-content: space-between;
   gap: var(--space-2);
   min-width: 0;
-  padding: var(--space-2) 0;
-  border-bottom: var(--hairline) solid var(--line);
 }
 
-.candidate > div {
-  display: flex;
-  flex-direction: column;
+.routeOptions {
   min-width: 0;
+  border-block: var(--hairline) solid var(--line);
 }
 
-.candidate > div > strong {
+.routeOptions[open] {
+  padding-bottom: var(--space-4);
+}
+
+.routeOptions > summary {
+  padding-block: var(--space-3);
   color: var(--text);
+}
+
+.routeOptions > summary small {
+  margin-inline-start: var(--space-2);
   font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
-  overflow-wrap: anywhere;
+  font-weight: var(--fw-regular);
+  color: var(--text-muted);
 }
 
-.formGrid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--control-min-w)), 1fr));
-  gap: var(--space-3);
-  min-width: 0;
-}
-
-.formGroup {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-  margin: 0;
-  padding: var(--space-4);
-  background: var(--surface-sunken);
-  border: var(--hairline) solid var(--line);
-  border-radius: var(--radius-block);
-}
-
-.formGroup > legend {
-  padding-inline: var(--space-2);
-  color: var(--text);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
-}
-
-/* One row of the route list: upstream id, weight, enabled, remove. */
 .routeRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.routeRow > :first-child {
-  flex: 1 1 var(--control-min-w);
-  min-width: 0;
-}
-
-.routeRow > input[type="number"] {
-  flex: 0 1 var(--space-12);
-  min-width: var(--space-12);
-}
-
-.check {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-  line-height: var(--lh-base);
-}
-
-/* A switch and its state word: the word is the value, the switch is the control. */
-.switchLine {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-  line-height: var(--lh-base);
-  cursor: pointer;
-}
-
-/* Route mode picker: native radios (keyboard + form semantics) with our paint. */
-.modeGroup {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--grid-min-sm)), 1fr));
-  gap: var(--space-2);
-  min-width: 0;
-}
-
-.modeOption {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-  min-width: 0;
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface-raised);
-  border: var(--hairline) solid var(--line);
-  border-radius: var(--radius-block);
-  cursor: pointer;
-}
-
-.modeOption > span {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.modeOption > span > strong {
-  color: var(--text);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
-}
-
-.modeOption > span > small {
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-  line-height: var(--lh-base);
-}
-
-/* The selected mode is the option's own background, never a block painted over it. */
-.modeSelected {
-  background: var(--accent-subtle);
-  border-color: var(--accent-border);
-}
-
-/* An account the rule may bind to. */
-.choice {
-  display: flex;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 6rem) auto auto;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface-raised);
-  border: var(--hairline) solid var(--line);
-  border-radius: var(--radius-control);
-  cursor: pointer;
 }
 
-.choice:hover {
-  background: var(--surface-hover);
-}
-
-.choice > span {
-  display: flex;
-  flex-direction: column;
+.routeRow input {
   min-width: 0;
 }
 
-.choice > span > strong {
-  color: var(--text);
-  font-size: var(--fs-12);
-  font-weight: var(--fw-medium);
-  overflow-wrap: anywhere;
+@container editor (max-width: 27rem) {
+  .routeRow {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+
+  .routeRow > :first-child {
+    grid-column: 1 / -1;
+  }
 }
 
-.choice > span > small {
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
+.footerError {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-height: 25dvh;
+  overflow-y: auto;
 }
 
-/* ── Bulk bar ───────────────────────────────────────────────────────────────── */
-/* Portalled to <body> by the page: the shell's enter animation sets a transform, which
-   would turn this bar's position:fixed into a containing block. */
+/* Selection changes the toolbar in flow; nothing floats over the final result. */
 .bulkBar {
-  position: fixed;
-  z-index: var(--z-floating);
-  inset-inline: 0;
-  bottom: var(--space-3);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  justify-content: flex-start;
   gap: var(--space-2);
-  width: min(calc(100% - var(--space-6)), var(--dialog-w));
-  margin-inline: auto;
   padding: var(--space-2) var(--space-3);
-  background: var(--surface-raised);
-  border: var(--hairline) solid var(--border-strong);
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-3);
+  background: var(--accent-subtle);
+  border-radius: var(--radius-control);
 }
 
-.bulkCount {
-  min-width: var(--space-6);
-  color: var(--accent-text-strong);
-  font-size: var(--fs-13);
-  font-weight: var(--fw-strong);
-  text-align: center;
+.bulkBar > :last-child {
+  margin-inline-start: auto;
 }
 
-.bulkDivider {
-  width: var(--hairline);
-  height: var(--space-4);
-  background: var(--border);
+.bulkBar small {
+  color: var(--text-muted);
+  font-size: var(--fs-12);
 }
 
 .bulkList {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
   max-height: var(--listbox-max-height);
   margin: 0;
   padding: 0;
@@ -468,30 +614,28 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: var(--space-2);
   min-width: 0;
-  padding: var(--space-1) 0;
+  padding: var(--space-2) 0;
   border-bottom: var(--hairline) solid var(--line);
 }
 
 .bulkListItem > code {
   min-width: 0;
-  color: var(--text);
   font-family: var(--font-mono);
-  font-size: var(--fs-11);
+  font-size: var(--fs-13);
   overflow-wrap: anywhere;
 }
 
 .bulkProgress {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
-  color: var(--text-muted);
-  font-size: var(--fs-11);
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .bulkProgressBar {
-  display: block;
   height: var(--space-1);
   overflow: hidden;
   background: var(--surface-sunken);
@@ -505,52 +649,37 @@
   transition: width var(--duration-standard) var(--ease-standard);
 }
 
-/* ── Column visibility popover ──────────────────────────────────────────────── */
-/* Positioned by popover.ts (fixed, flips above the trigger near the bottom edge), so it
-   cannot open off-screen the way an absolutely-positioned menu did (P3-2). */
+.menuAnchor {
+  display: inline-flex;
+  min-width: 0;
+}
+
 .menu {
   position: fixed;
   z-index: var(--z-popup);
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
   max-height: var(--listbox-max-height);
-  margin: 0;
-  padding: var(--space-2);
+  max-width: calc(100vw - var(--space-4));
+  padding: var(--space-1);
   overflow-y: auto;
   background: var(--surface-raised);
   border: var(--hairline) solid var(--line);
   border-radius: var(--radius-card);
-  box-shadow: var(--shadow-3);
+  box-shadow: var(--shadow-2);
 }
 
 .menuItem {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
+  flex-shrink: 0;
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-control);
   color: var(--text);
-  font-size: var(--fs-12);
-  line-height: var(--lh-base);
-  white-space: nowrap;
-  cursor: pointer;
+  font-size: var(--fs-13);
 }
 
-/* The catalog is the page's only scrolling table; the shell supplies the frame. */
-.catalog {
-  min-width: 0;
-}
-
-/* The identity column carries a public id and an upstream id; 200px truncated both. The
-   cap is per column so the other cells keep the global default. */
-.idCell {
-  --table-cell-max: 340px;
-}
-
-/* The card layout has room for the upstream id; the table row does not (it shares the
-   cell with the public id, and both truncated into each other). Table = >=900px. */
-@media (min-width: 900px) {
-  .idCell .upstreamId {
-    display: none;
+@media (prefers-reduced-motion: reduce) {
+  .filters > button[aria-controls]:not([role]) > svg,
+  .bulkProgressBar > span {
+    transition: none;
   }
 }

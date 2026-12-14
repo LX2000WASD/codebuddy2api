@@ -1,7 +1,7 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useState, type CSSProperties } from "react";
 import { create } from "zustand";
-import { api, object } from "./api";
-import { chooseLanguage, languagePreference, useT, type LangPref } from "./i18n";
+import { api, object, useSession } from "./api";
+import { chooseLanguage, useLanguagePreference, useT, type LangPref } from "./i18n";
 import { Drawer, DrawerPresence, Icon, IconButton } from "./ui";
 import s from "./appearance.module.scss";
 import "./theme.scss";
@@ -10,16 +10,16 @@ export type Mode = "system" | "light" | "dark";
 export type Palette = "green" | "blue" | "rose" | "amber";
 const key = "codebuddy.appearance";
 const modes: Mode[] = ["system", "light", "dark"];
-const palettes: Palette[] = ["green", "blue", "rose", "amber"];
+const palettes: Palette[] = ["blue", "green", "rose", "amber"];
 export function parseAppearance(raw: string | null): { mode: Mode; palette: Palette } {
   try {
     const value = JSON.parse(raw ?? "null") as { mode?: Mode; palette?: Palette } | null;
     return {
       mode: modes.includes(value?.mode as Mode) ? value!.mode! : "system",
-      palette: palettes.includes(value?.palette as Palette) ? value!.palette! : "green",
+      palette: palettes.includes(value?.palette as Palette) ? value!.palette! : "blue",
     };
   } catch {
-    return { mode: "system", palette: "green" };
+    return { mode: "system", palette: "blue" };
   }
 }
 function savedAppearance() {
@@ -67,9 +67,10 @@ export function chooseAppearance(value: Partial<{ mode: Mode; palette: Palette }
   }
   useAppearance.setState({ ...next, persisted });
 }
-const LANGUAGE_CYCLE: LangPref[] = ["system", "zh", "en"];
-/** Save through the API as well, so the CLI and other browsers share the choice. */
-function persistLanguage(value: LangPref) {
+/** Only authenticated administrators can sync the language to other clients. */
+export function setLanguage(value: LangPref) {
+  chooseLanguage(value);
+  if (useSession.getState().status !== "authenticated") return;
   void api
     .get<unknown>("/settings")
     .then((response) =>
@@ -79,55 +80,39 @@ function persistLanguage(value: LangPref) {
       }),
     )
     .catch(() => undefined);
-} /** One click moves to the next interface language: system, Chinese, English. */
-export function LanguageToggle({ onChoose }: { onChoose?: () => void } = {}) {
+}
+
+export function LanguageToggle() {
   const t = useT();
-  const [pref, setPref] = useState(languagePreference);
-  const name = { system: t("appearance.lang.system"), zh: "中文", en: "English" }[pref];
-  const label = t("appearance.languageIs", { lang: name });
+  const pref = useLanguagePreference();
+  const label = t("appearance.language");
   return (
-    <IconButton
-      icon={
-        pref === "system" ? (
-          "globe"
-        ) : (
-          <span className={s.langGlyph}>{pref === "zh" ? "中" : "EN"}</span>
-        )
-      }
-      label={label}
-      onClick={() => {
-        const next = LANGUAGE_CYCLE[(LANGUAGE_CYCLE.indexOf(pref) + 1) % LANGUAGE_CYCLE.length]!;
-        chooseLanguage(next);
-        setPref(next);
-        persistLanguage(next);
-        onChoose?.();
-      }}
-    />
+    <label className={s.language} title={label}>
+      <Icon name="globe" />
+      <select
+        aria-label={label}
+        value={pref}
+        onChange={(event) => setLanguage(event.target.value as LangPref)}
+      >
+        <option value="system">{t("appearance.lang.system")}</option>
+        <option value="zh">中文</option>
+        <option value="en">English</option>
+      </select>
+    </label>
   );
 }
 
-/**
- * The two independent appearance axes: mode (system / light / dark) and the light-mode palette.
- *
- * The swatches are the four palette seeds from theme.scss. CSS cannot resolve another
- * element's accent, so the seed hue is the one value that has to be repeated here; the
- * lightness and chroma still come from the theme tokens, so a change to either moves every
- * swatch with the real theme.
- */
 const SWATCH_HUE: Record<Palette, number> = { green: 145, blue: 255, rose: 350, amber: 70 };
 
 export function Appearance({ onOpen }: { onOpen?: () => void } = {}) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const { mode, palette, dark, persisted } = useAppearance();
-  // main.tsx also calls initializeAppearance() at startup; this is the idempotent
-  // re-run for a client that mounts the control on its own (tests, storybook).
-  useEffect(initializeAppearance, []);
+  const { mode, palette, persisted } = useAppearance();
   return (
     <>
       <IconButton
         icon="appearance"
-        label="外观设置"
+        label={t("appearance.title")}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => {
@@ -138,17 +123,17 @@ export function Appearance({ onOpen }: { onOpen?: () => void } = {}) {
       <DrawerPresence>
         {open && (
           <Drawer
-            title="外观设置"
+            title={t("appearance.title")}
             closeLabel={t("common.closeDrawer")}
             onClose={() => setOpen(false)}
           >
             <fieldset className={s.choices}>
-              <legend>显示模式</legend>
+              <legend>{t("appearance.mode")}</legend>
               {(
                 [
-                  ["system", "跟随系统", "system"],
-                  ["light", "浅色", "sun"],
-                  ["dark", "深色", "moon"],
+                  ["system", t("appearance.lang.system"), "system"],
+                  ["light", t("appearance.light"), "sun"],
+                  ["dark", t("appearance.dark"), "moon"],
                 ] as const
               ).map(([value, label, icon]) => (
                 <label key={value} className={s.choice}>
@@ -164,16 +149,9 @@ export function Appearance({ onOpen }: { onOpen?: () => void } = {}) {
                 </label>
               ))}
             </fieldset>
-            <fieldset className={s.choices} disabled={dark}>
-              <legend>浅色配色</legend>
-              {(
-                [
-                  ["green", "青叶"],
-                  ["blue", "雾蓝"],
-                  ["rose", "蔷薇"],
-                  ["amber", "暖砂"],
-                ] as const
-              ).map(([value, label]) => (
+            <fieldset className={s.choices}>
+              <legend>{t("appearance.palette")}</legend>
+              {palettes.map((value) => (
                 <label key={value} className={s.choice}>
                   <input
                     type="radio"
@@ -187,16 +165,15 @@ export function Appearance({ onOpen }: { onOpen?: () => void } = {}) {
                     style={{ "--swatch-hue": SWATCH_HUE[value] } as CSSProperties}
                     aria-hidden="true"
                   />
-                  <span>{label}</span>
+                  <span>{t(`appearance.${value}`)}</span>
                 </label>
               ))}
             </fieldset>
-            <p className={s.note}>
-              {dark
-                ? "深色使用固定配色；浅色偏好会保留，切回浅色后生效。"
-                : "配色只应用于浅色界面，不改变状态颜色。"}
-            </p>
-            {!persisted && <p role="status">浏览器无法保存偏好，本次会话内仍然生效。</p>}
+            {!persisted && (
+              <p className={s.note} role="status">
+                {t("appearance.sessionOnly")}
+              </p>
+            )}
           </Drawer>
         )}
       </DrawerPresence>

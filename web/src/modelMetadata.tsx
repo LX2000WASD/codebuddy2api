@@ -1,70 +1,24 @@
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import type { ModelRule, RecordValue } from "./api";
-import { t } from "./i18n";
+import { t, type MessageKey } from "./i18n";
 import m from "./models.module.scss";
-import { Badge, Cluster, Empty, Field, Panel, Select, Stack, type BadgeTone } from "./ui";
-import { DataValue, profileLabel } from "./values";
+import { Badge, Cluster, Empty, Field, Select, Stack, type BadgeTone } from "./ui";
+import { DataValue, profileLabel, profiles } from "./values";
 
 type Facts = Pick<ModelRule, "capabilities" | "limits" | "metadata_by_profile">;
 /** Routing scope shown next to the account count in the detail drawer. */
-type RoutingFacts = Partial<Pick<ModelRule, "region" | "profile" | "credential_ids">> &
-  Pick<ModelRule, "available_credentials">;
+type RoutingFacts = Partial<
+  Pick<ModelRule, "enabled" | "region" | "profile" | "credential_ids" | "available_credentials">
+>;
 const record = (value: unknown): RecordValue =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as RecordValue)
     : {};
-const names: Record<string, string> = {
-  images: "图片",
-  tools: "工具",
-  reasoning: "思考",
-  thinking_disable: "关闭思考",
-};
-const states: Record<string, string> = {
-  supported: "支持",
-  unsupported: "不支持",
-  mixed: "因路由而异",
-  unknown: "未知",
-};
-const labels: Record<string, string> = {
-  id: "上游标识",
-  name: "显示名称",
-  vendor: "厂商标识",
-  description: "说明",
-  descriptionZh: "中文说明",
-  descriptionEn: "英文说明",
-  credits: "目录倍率（原值）",
-  tags: "标签",
-  isDefault: "上游默认模型",
-  disabled: "上游停用",
-  iconUrl: "图标地址（不自动加载）",
-  supportsImages: "声明支持图片",
-  disabledMultimodal: "禁用多模态",
-  supportsToolCall: "声明支持工具",
-  supportsReasoning: "声明支持思考",
-  onlyReasoning: "仅思考模式",
-  canDisableThinking: "允许关闭思考",
-  supportsExtra: "上游扩展标记",
-  maxInputTokens: "最大输入 Token",
-  maxOutputTokens: "最大输出 Token",
-  maxAllowedSize: "上游预算（原值）",
-  contextWindow: "上下文窗口",
-  defaultLength: "默认窗口",
-  supportedLengths: "可选窗口",
-  reasoning: "思考选项",
-  defaultEffort: "默认强度",
-  effort: "强度",
-  supportedEfforts: "可选强度",
-  summary: "摘要建议",
-  relatedModels: "关联模型",
-  lite: "普通模式",
-  temperature: "温度建议",
-  top_p: "Top P 建议",
-  top_k: "Top K 建议",
-  repetition_penalty: "重复惩罚建议",
-};
-const groups: [string, string[]][] = [
+const mainCapabilities = ["images", "tools", "reasoning"] as const;
+const allCapabilities = [...mainCapabilities, "thinking_disable"] as const;
+const groups: [MessageKey, string[]][] = [
   [
-    "基本信息",
+    "models.meta.basic",
     [
       "id",
       "name",
@@ -80,7 +34,7 @@ const groups: [string, string[]][] = [
     ],
   ],
   [
-    "能力与限制",
+    "models.meta.capabilities",
     [
       "supportsImages",
       "disabledMultimodal",
@@ -96,7 +50,7 @@ const groups: [string, string[]][] = [
     ],
   ],
   [
-    "思考与参数建议",
+    "models.meta.parameters",
     [
       "reasoning",
       "relatedModels",
@@ -109,6 +63,15 @@ const groups: [string, string[]][] = [
   ],
 ];
 
+const metadataKeys = new Set([
+  ...groups.flatMap(([, keys]) => keys),
+  "defaultLength",
+  "supportedLengths",
+  "defaultEffort",
+  "effort",
+  "supportedEfforts",
+  "lite",
+]);
 /** A declared capability as a badge: the tone is the state, the text says it too. */
 const stateTone: Record<string, BadgeTone> = {
   supported: "good",
@@ -117,36 +80,41 @@ const stateTone: Record<string, BadgeTone> = {
   unknown: "neutral",
 };
 
-/** Every declaration carries the shared-directory marker, so it is computed once. */
+function capabilityState(raw: unknown) {
+  return typeof raw === "string" && Object.hasOwn(stateTone, raw) ? raw : "unknown";
+}
+
 function inheritsShared(metadata: unknown): boolean {
-  return variants(metadata).some(([, rows]) =>
-    rows.some((entry) => record(entry.catalog_source).kind === "shared"),
-  );
+  const sources = record(metadata);
+  return profiles.some((profile) => {
+    const rows = sources[profile];
+    return (
+      Array.isArray(rows) &&
+      rows.some((row) => record(record(row).catalog_source).kind === "shared")
+    );
+  });
 }
 
 export function CapabilityBadges({ model, full = false }: { model: Facts; full?: boolean }) {
   const declared = record(model.capabilities);
   return (
     <Cluster gap="1">
-      {(full ? Object.keys(names) : ["images", "tools", "reasoning"]).map((key) => {
-        const raw = declared[key];
-        const state = typeof raw === "string" && Object.hasOwn(states, raw) ? raw : "unknown";
+      {(full ? allCapabilities : mainCapabilities).map((key) => {
+        const state = capabilityState(declared[key]);
         return (
           <Badge key={key} tone={stateTone[state]}>
-            {names[key]}：{states[state]}
+            {t("models.cap.state", {
+              name: t(`models.cap.${key}`),
+              state: t(`models.cap.${state}`),
+            })}
           </Badge>
         );
       })}
-      {inheritsShared(model.metadata_by_profile) && <Badge tone="neutral">国际共享目录</Badge>}
+      {inheritsShared(model.metadata_by_profile) && <Badge>{t("models.cap.shared")}</Badge>}
     </Cluster>
   );
 }
 
-const chipNames: Record<string, string> = {
-  images: "视觉",
-  tools: "工具",
-  reasoning: "推理",
-};
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
 export function formatTokens(value: number): string {
   if (value >= 1_000_000) {
@@ -218,41 +186,41 @@ export function rateOf(credits: unknown): number | null {
   return typeof credits === "number" && Number.isFinite(credits) && credits >= 0 ? credits : null;
 }
 export function formatRate(value: number): string {
-  return `${Math.round(value * 100) / 100}x`;
+  return `${value > 0 && value < 0.01 ? Number(value.toPrecision(2)) : Math.round(value * 100) / 100}x`;
 }
 export function CapabilityChips({ model }: { model: Facts }) {
   const declared = record(model.capabilities);
-  const notes: string[] = [];
+  const supported: string[] = [];
+  const mixed: string[] = [];
+  let unknown = 0;
+  for (const key of mainCapabilities) {
+    const state = capabilityState(declared[key]);
+    if (state === "supported") supported.push(t(`models.cap.${key}`));
+    else if (state === "mixed") mixed.push(t(`models.cap.${key}`));
+    else if (state === "unknown") unknown++;
+  }
   return (
-    <span className={m.cellLine}>
-      {(["images", "tools", "reasoning"] as const).map((key) => {
-        const raw = declared[key];
-        const state = typeof raw === "string" && Object.hasOwn(states, raw) ? raw : "unknown";
-        if (state === "mixed") notes.push(`${names[key]}${states[state]}`);
-        return (
-          <Badge key={key} tone={stateTone[state]} title={`${names[key]}：${states[state]}`}>
-            {chipNames[key]}
-          </Badge>
-        );
-      })}
-      {notes.map((note) => (
-        <small className={m.muted} key={note}>
-          {note}
-        </small>
-      ))}
-      {inheritsShared(model.metadata_by_profile) && <small className={m.muted}>国际共享目录</small>}
+    <span className={m.capabilities}>
+      {supported.length > 0 && <span>{supported.join(" · ")}</span>}
+      {mixed.length > 0 && <small>{t("models.cap.differs", { name: mixed.join(" · ") })}</small>}
+      {!supported.length && !mixed.length && (
+        <small>{t(unknown ? "models.cap.unknown" : "models.cap.unsupported")}</small>
+      )}
+      {inheritsShared(model.metadata_by_profile) && <small>{t("models.cap.shared")}</small>}
     </span>
   );
 }
 export function EffortChips({ model }: { model: Facts }) {
   const { options, defaults, closable, only } = effortSummary(model);
   const state = record(model.capabilities).reasoning;
-  if (state === "unsupported") return <span className={m.muted}>不支持思考</span>;
+  if (state === "unsupported")
+    return <span className={m.muted}>{t("models.cap.noReasoning")}</span>;
   if (!options.length && !closable && !only) {
     if (state === "supported")
       return (
         <span className={m.muted}>
-          固定档{defaults.length === 1 ? ` · 默认 ${defaults[0]}` : ""}
+          {t("models.cap.fixed")}
+          {defaults.length === 1 ? ` · ${t("models.cap.default", { value: defaults[0] })}` : ""}
         </span>
       );
     return <span className={m.muted}>—</span>;
@@ -263,13 +231,13 @@ export function EffortChips({ model }: { model: Facts }) {
         <Badge
           key={value}
           tone={defaults.includes(value) ? "good" : "neutral"}
-          title={defaults.includes(value) ? "默认档" : undefined}
+          title={defaults.includes(value) ? t("models.cap.defaultEffort") : undefined}
         >
           {value}
         </Badge>
       ))}
-      {only && <Badge tone="neutral">仅思考</Badge>}
-      {closable && <Badge tone="neutral">可关闭</Badge>}
+      {only && <Badge>{t("models.cap.only")}</Badge>}
+      {closable && <Badge>{t("models.cap.closable")}</Badge>}
     </span>
   );
 }
@@ -285,16 +253,23 @@ export function SpecValue({ model, kind }: { model: Facts; kind: "input" | "outp
   );
 }
 export function modelSearchText(
-  model: Pick<ModelRule, "id" | "public_id" | "upstream_id"> & Facts,
+  model: Pick<ModelRule, "id" | "public_id" | "upstream_id" | "routes"> & Facts,
 ): string {
-  const parts: unknown[] = [model.id, model.public_id, model.upstream_id, modelDisplayName(model)];
-  for (const [, rows] of variants(model.metadata_by_profile))
+  const parts = [model.id, model.public_id];
+  if (model.upstream_id) parts.push(model.upstream_id);
+  for (const route of model.routes ?? []) parts.push(route.upstream_id);
+  for (const [, rows] of variants(model.metadata_by_profile)) {
     for (const row of rows) {
-      parts.push(row.name, row.vendor, row.descriptionZh, row.descriptionEn, row.tags);
+      for (const key of ["name", "vendor", "description", "descriptionZh", "descriptionEn"]) {
+        const value = row[key];
+        if (typeof value === "string") parts.push(value);
+      }
+      if (typeof row.tags === "string") parts.push(row.tags);
+      else if (Array.isArray(row.tags))
+        for (const tag of row.tags) if (typeof tag === "string") parts.push(tag);
     }
-  const text: string[] = [];
-  for (const part of parts.flat()) if (typeof part === "string" && part) text.push(part);
-  return text.join(" ").toLowerCase();
+  }
+  return parts.join(" ").toLowerCase();
 }
 
 function MetaFields({ data, depth = 0 }: { data: RecordValue; depth?: number }) {
@@ -302,10 +277,12 @@ function MetaFields({ data, depth = 0 }: { data: RecordValue; depth?: number }) 
     <dl className={m.metadataFields}>
       {Object.entries(data).map(([key, value]) => (
         <Fragment key={key}>
-          <dt title={key}>{Object.hasOwn(labels, key) ? labels[key] : key}</dt>
+          <dt title={key}>{metadataKeys.has(key) ? t(`models.meta.${key}`) : key}</dt>
           <dd>
             {value !== null && typeof value === "object" && !Array.isArray(value) && depth < 3 ? (
               <MetaFields data={record(value)} depth={depth + 1} />
+            ) : typeof value === "boolean" ? (
+              <Badge>{t(value ? "fusion.common.yes" : "fusion.common.no")}</Badge>
             ) : (
               <DataValue value={value} />
             )}
@@ -318,7 +295,7 @@ function MetaFields({ data, depth = 0 }: { data: RecordValue; depth?: number }) 
 
 function variants(value: unknown): [string, RecordValue[]][] {
   return Object.entries(record(value))
-    .filter(([key]) => ["cn-cli", "cn-work", "intl-cli", "intl-work"].includes(key))
+    .filter(([key]) => profiles.includes(key))
     .map(([profile, values]) => [profile, Array.isArray(values) ? values.map(record) : []]);
 }
 
@@ -335,9 +312,9 @@ export function modelDisplayName(model: Facts): string {
 
 function CatalogSource({ entry }: { entry: RecordValue }) {
   const source = record(entry.catalog_source);
-  if (source.kind === "direct") return <p className={m.note}>目录来源：当前产品直接声明。</p>;
+  if (source.kind === "direct") return <p className={m.note}>{t("models.meta.direct")}</p>;
   if (source.kind !== "shared") return null;
-  const profiles = Array.isArray(source.profiles)
+  const products = Array.isArray(source.profiles)
     ? source.profiles.filter(
         (profile): profile is string =>
           typeof profile === "string" && ["intl-cli", "intl-work"].includes(profile),
@@ -345,21 +322,25 @@ function CatalogSource({ entry }: { entry: RecordValue }) {
     : [];
   const originals = Array.isArray(entry.source_variants) ? entry.source_variants.map(record) : [];
   return (
-    <Panel title="共享目录来源">
+    <section className={m.detailSection}>
+      <h3>{t("models.meta.shared")}</h3>
       <p className={m.note}>
-        继承自{profiles.length ? profiles.map(profileLabel).join("、") : "未注明来源"}
-        ；当前账号未直接声明此模型，权限与实际扣费以上游为准。
+        {t("models.meta.inherited", {
+          products: products.length
+            ? products.map(profileLabel).join(", ")
+            : t("models.meta.unknown"),
+        })}
       </p>
       {originals.map((original, index) => (
         <details className={m.rawData} key={index}>
           <summary>
-            {profileLabel(typeof original.profile === "string" ? original.profile : "")} · 来源版本{" "}
-            {index + 1}
+            {profileLabel(typeof original.profile === "string" ? original.profile : "")} ·{" "}
+            {t("models.meta.source", { index: index + 1 })}
           </summary>
           <MetaFields data={record(original.metadata)} />
         </details>
       ))}
-    </Panel>
+    </section>
   );
 }
 
@@ -371,34 +352,50 @@ function CatalogSource({ entry }: { entry: RecordValue }) {
 function AvailableAccounts({ model, total }: { model: RoutingFacts; total: number | null }) {
   const available = model.available_credentials;
   const bindings = model.credential_ids ?? [];
-  const tone: BadgeTone = available === undefined ? "neutral" : available > 0 ? "good" : "bad";
-  const scope = bindings.length
-    ? t("models.detail.strictBinding", { count: bindings.length })
-    : model.region
-      ? t("models.detail.regionRoute", { region: profileLabel(model.region) })
-      : t("models.detail.autoRoute");
+  const disabled = model.enabled === false;
+  const tone: BadgeTone =
+    disabled || available === undefined ? "neutral" : available > 0 ? "good" : "bad";
+  const scope = model.profile || model.region;
   return (
-    <Panel title={t("models.detail.accounts")}>
-      <Stack gap="1">
-        <Cluster gap="2">
-          <Badge tone={tone}>
-            {available === undefined
+    <section className={m.detailSection}>
+      <Cluster gap="2">
+        <h3>{t("models.detail.accounts")}</h3>
+        <Badge tone={tone}>
+          {disabled
+            ? t("models.avail.disabled")
+            : available === undefined
               ? t("models.avail.unknown")
               : total === null
                 ? t("models.avail.accountsOnly", { available })
                 : t("models.avail.accounts", { available, total })}
-          </Badge>
-          <small className={m.muted}>{scope}</small>
-        </Cluster>
-        <small className={m.muted}>
-          {available === undefined
+        </Badge>
+      </Cluster>
+      <p className={m.note}>
+        {bindings.length > 0 && t("models.detail.strictBinding", { count: bindings.length })}
+        {scope
+          ? t("models.detail.regionRoute", { region: profileLabel(scope) })
+          : !bindings.length && t("models.detail.autoRoute")}
+      </p>
+      <p className={m.note}>
+        {disabled
+          ? t("models.avail.reason.disabled")
+          : available === undefined
             ? t("models.avail.reason.unknown")
             : available > 0
               ? t("models.detail.accountsHint")
               : t("models.detail.noAccounts")}
-        </small>
-      </Stack>
-    </Panel>
+      </p>
+    </section>
+  );
+}
+
+function RawMetadata({ entry }: { entry: RecordValue }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className={m.rawData} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{t("models.meta.json")}</summary>
+      {open && <pre>{JSON.stringify(entry, null, 2)}</pre>}
+    </details>
   );
 }
 
@@ -406,47 +403,46 @@ export function ModelMetadata({
   model,
   totalAccounts = null,
 }: {
-  model: Facts;
+  model: Facts & RoutingFacts;
   totalAccounts?: number | null;
 }) {
   const [selected, setSelected] = useState("");
-  const sources = variants(model.metadata_by_profile);
+  const sources = useMemo(() => variants(model.metadata_by_profile), [model.metadata_by_profile]);
   const active = sources.find(([profile]) => profile === selected) ?? sources[0];
   const limits = record(model.limits);
   return (
     <>
-      <p className={m.note}>
-        以下为上游声明，不代表模型原生模态或实测保证；目录参数不会自动覆盖客户端请求。
-      </p>
-      <AvailableAccounts model={model as Facts & RoutingFacts} total={totalAccounts} />
-      <Panel title="能力概要">
+      {model.enabled !== undefined && <AvailableAccounts model={model} total={totalAccounts} />}
+      <section className={m.detailSection}>
+        <h3>{t("models.meta.overview")}</h3>
         <CapabilityBadges model={model} full />
         <dl className={m.metadataFields}>
           {["maxInputTokens", "maxOutputTokens"].map((key) => {
             const limit = record(limits[key]);
             return (
               <Fragment key={key}>
-                <dt>{labels[key]}</dt>
+                <dt>{t(`models.meta.${key}`)}</dt>
                 <dd>
                   {limit.state === "mixed" ? (
-                    "因路由而异"
+                    t("models.cap.mixed")
                   ) : limit.state === "known" ? (
                     <DataValue value={limit.value} />
                   ) : (
-                    "未知"
+                    t("models.cap.unknown")
                   )}
                 </dd>
               </Fragment>
             );
           })}
         </dl>
-      </Panel>
+        <p className={m.note}>{t("models.meta.disclaimer")}</p>
+      </section>
       {!active ? (
-        <Empty title="尚无模型元数据">未知不等于不支持；请等待账号目录同步。</Empty>
+        <Empty title={t("models.meta.missing")}>{t("models.meta.wait")}</Empty>
       ) : (
         <>
-          <Field label="查看产品声明">
-            <Select label="查看产品声明" value={active[0]} onChange={(value) => setSelected(value)}>
+          <Field label={t("models.meta.view")}>
+            <Select label={t("models.meta.view")} value={active[0]} onChange={setSelected}>
               {sources.map(([profile]) => (
                 <option key={profile} value={profile}>
                   {profileLabel(profile)}
@@ -454,33 +450,30 @@ export function ModelMetadata({
               ))}
             </Select>
           </Field>
-          {active[1].length > 1 && (
-            <p className={m.note}>同一产品的账号声明存在差异；以下保留各版本，不公开账号身份。</p>
-          )}
+          {active[1].length > 1 && <p className={m.note}>{t("models.meta.variants")}</p>}
           {active[1].map((entry, index) => (
             <section
               key={`${active[0]}-${index}`}
-              aria-label={`${profileLabel(active[0])} 声明 ${index + 1}`}
+              aria-label={`${profileLabel(active[0])} ${t("models.meta.version", { index: index + 1 })}`}
             >
-              {active[1].length > 1 && <h3>声明 {index + 1}</h3>}
-              {!Object.keys(entry).length && <Empty title="此来源未提供能力信息" />}
-              <CatalogSource entry={entry} />
-              {groups.map(([title, keys]) => {
-                const data = Object.fromEntries(
-                  keys.filter((key) => Object.hasOwn(entry, key)).map((key) => [key, entry[key]]),
-                );
-                return (
-                  Object.keys(data).length > 0 && (
-                    <Panel title={title} key={title}>
-                      <MetaFields data={data} />
-                    </Panel>
-                  )
-                );
-              })}
-              <details className={m.rawData}>
-                <summary>查看安全元数据 JSON</summary>
-                <pre>{JSON.stringify(entry, null, 2)}</pre>
-              </details>
+              <Stack gap="3" className={m.declaration}>
+                {active[1].length > 1 && <h3>{t("models.meta.version", { index: index + 1 })}</h3>}
+                {!Object.keys(entry).length && <Empty title={t("models.meta.noInfo")} />}
+                <CatalogSource entry={entry} />
+                {groups.map(([title, keys]) => {
+                  const fields = keys.filter((key) => Object.hasOwn(entry, key));
+                  if (!fields.length) return null;
+                  return (
+                    <section className={m.detailSection} key={title}>
+                      <h3>{t(title)}</h3>
+                      <MetaFields
+                        data={Object.fromEntries(fields.map((key) => [key, entry[key]]))}
+                      />
+                    </section>
+                  );
+                })}
+                <RawMetadata entry={entry} />
+              </Stack>
             </section>
           ))}
         </>

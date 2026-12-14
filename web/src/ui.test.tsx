@@ -143,6 +143,33 @@ describe("Table", () => {
     expect(scss).toMatch(/\.headCell\s*\{[^}]*position:\s*sticky/s);
   });
 
+  it("offers one sort control and selects the filtered list on a phone", () => {
+    setViewport(390);
+    const onSort = vi.fn();
+    const onChange = vi.fn();
+    render(
+      <Table
+        label="请求记录"
+        columns={columns}
+        rows={rows}
+        rowKey={(row) => row.id}
+        onSort={onSort}
+        selection={{
+          selected: new Set(["a", "outside"]),
+          rowLabel: (row) => row.id,
+          selectAllLabel: "全选当前列表",
+          onChange,
+        }}
+      />,
+    );
+    const all = screen.getByRole("checkbox", { name: "全选当前列表" });
+    expect(all).toHaveProperty("indeterminate", true);
+    fireEvent.click(all);
+    expect(onChange).toHaveBeenCalledWith(new Set(["outside", ...rows.map((row) => row.id)]));
+    fireEvent.click(screen.getByRole("button", { name: "模型/产品" }));
+    expect(onSort).toHaveBeenCalledWith("model");
+  });
+
   it("turns every row into a dl of dt/dd pairs below 900px, actions included", () => {
     setViewport(390);
     const { container } = render(<TableHarness />);

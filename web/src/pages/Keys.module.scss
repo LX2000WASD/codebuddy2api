@@ -1,57 +1,229 @@
 @use "../design/breakpoints.scss" as bp;
 
-/* The key editor: one column, controls full width, the action row at the end. */
-.form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  min-width: 0;
-}
-
-/* The two selects stay native: their value set is long, the platform list is the best
-   keyboard story there is, and a Field already names them. */
-.control {
-  @include bp.control-face;
-}
-
-.fieldset {
-  margin: 0;
-  padding: var(--space-3) var(--space-4);
-  border: var(--hairline) solid var(--line);
-  border-radius: var(--radius-block);
-}
-
-.fieldset legend {
-  padding: 0 var(--space-1);
-  color: var(--text-muted);
-  font-size: var(--fs-12);
-}
-
-.hint {
-  margin: 0 0 var(--space-2);
-  color: var(--text-subtle);
-  font-size: var(--fs-11);
-}
-
-/* A single checkbox with its own label text. */
-.check {
+.connection,
+.external,
+.check,
+.link {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  margin-bottom: var(--space-1);
-  color: var(--text-muted);
-  font-size: var(--fs-12);
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 
-.note {
+.connection {
+  flex: 1 1 24rem;
+  flex-wrap: wrap;
+  max-width: 36rem;
+  gap: var(--space-2) var(--space-3);
+
+  select {
+    width: auto;
+  }
+}
+
+.address,
+.mono,
+.secret {
+  font-family: var(--font-mono);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
+.address {
+  flex: 1 1 10rem;
+  min-width: min(9rem, 100%);
+  user-select: all;
+}
+
+.link {
+  color: var(--accent-text-strong);
+  text-decoration: none;
+
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.external,
+.hint,
+.dates,
+.maintenance p {
   margin: 0;
-  padding: var(--space-3) var(--space-4);
   color: var(--text-muted);
+  font-size: var(--fs-13);
+  line-height: var(--lh-base);
+}
+
+.external {
+  padding: var(--space-3) var(--space-4);
   background: var(--surface-sunken);
   border-radius: var(--radius-block);
-  font-size: var(--fs-11);
-  line-height: var(--lh-relaxed);
+
+  svg {
+    flex: none;
+  }
+}
+
+.search {
+  flex: 1 1 14rem;
+  max-width: 24rem;
+}
+
+.table {
+  font-variant-numeric: tabular-nums;
+
+  &[data-scroll] {
+    border: var(--hairline) solid var(--line);
+    border-radius: var(--radius-card);
+    overflow: hidden;
+  }
+
+  table {
+    min-width: 100%;
+  }
+
+  td {
+    vertical-align: middle;
+  }
+}
+
+.identity {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-1);
+  line-height: var(--lh-tight);
+
+  strong {
+    font-weight: var(--fw-medium);
+    overflow-wrap: anywhere;
+  }
+}
+
+.mono {
+  color: var(--text-subtle);
+  font-size: var(--fs-12);
+}
+
+.form,
+.models {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.form {
+  container: key-editor / inline-size;
+  overflow-wrap: anywhere;
+}
+
+.control {
+  @include bp.control-face;
+  appearance: auto;
+  max-width: 100%;
+  font-size: var(--fs-13);
+  cursor: pointer;
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+@container key-editor (max-width: 21rem) {
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.models {
+  legend {
+    padding: 0;
+    margin-bottom: var(--space-1);
+    font-size: var(--fs-13);
+    color: var(--text-muted);
+    font-weight: var(--fw-medium);
+  }
+
+  .search {
+    flex: none;
+    max-width: none;
+  }
+}
+
+.options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  max-height: min(30dvh, 18rem);
+  overflow-y: auto;
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius-control);
+
+  .check {
+    padding: var(--space-1) var(--space-3);
+
+    &:hover {
+      background: var(--surface-hover);
+    }
+
+    & + .check {
+      border-top: var(--hairline) solid var(--line);
+    }
+  }
+}
+
+.check {
+  min-height: var(--control-h-md);
+  cursor: pointer;
+
+  input {
+    margin: 0;
+    flex: none;
+    accent-color: var(--accent);
+  }
+
+  .mono {
+    margin-inline-start: auto;
+    text-align: end;
+  }
+}
+
+.maintenance,
+.dates {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.maintenance {
+  margin-top: var(--space-1);
+  padding-top: var(--space-4);
+  border-top: var(--hairline) solid var(--line);
+}
+
+.dates {
+  gap: var(--space-1);
+  font-variant-numeric: tabular-nums;
+}
+
+.footerError {
+  flex: 1 0 100%;
+  min-width: 0;
+  max-height: 25dvh;
+  overflow: auto;
+}
+
+.error {
+  margin: var(--space-1) 0 0;
+  font-size: var(--fs-13);
+  color: var(--danger-fg);
 }
 
 .warning {
@@ -61,23 +233,28 @@
   background: var(--warning-bg);
   border: var(--hairline) solid var(--warning-border);
   border-radius: var(--radius-block);
-  font-size: var(--fs-12);
+  font-size: var(--fs-13);
 }
 
-/* A one-time secret is read character by character, so it wraps anywhere and never gets
-   an ellipsis. */
+.keyName {
+  overflow-wrap: anywhere;
+}
+
 .secret {
   display: block;
   padding: var(--space-3);
   color: var(--text);
   background: var(--surface-sunken);
   border-radius: var(--radius-block);
-  font-family: var(--font-mono);
-  font-size: var(--fs-12);
-  overflow-wrap: anywhere;
+  user-select: all;
+  word-break: break-all;
+  direction: ltr;
 }
 
-.mono {
-  font-family: var(--font-mono);
-  font-size: var(--fs-11);
+@media (pointer: coarse) {
+  .check,
+  .control,
+  .link {
+    min-height: var(--control-h-touch);
+  }
 }

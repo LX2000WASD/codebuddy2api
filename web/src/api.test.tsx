@@ -6,20 +6,24 @@ import {
   type AxiosAdapter,
   type InternalAxiosRequestConfig,
 } from "axios";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   api,
   credentialResponse,
   establishSession,
   errorMessage,
+  invalidateSnapshots,
   metric,
   modelResponse,
   object,
+  rememberSnapshot,
+  sharedSnapshot,
   useResource,
   useSession,
 } from "./api";
 const adapter = api.defaults.adapter;
 afterEach(() => {
+  vi.restoreAllMocks();
   api.defaults.adapter = adapter;
   useSession.setState({ status: "checking", csrf: null, error: null });
 });
@@ -60,10 +64,19 @@ function abortableAdapter(reply: (config: InternalAxiosRequestConfig) => unknown
   return { adapter, seen };
 }
 
-/**
- * Module-level on purpose: useResource depends on `normalize`, so an inline parser
- * would restart the effect on every render (and, with a real request, spin).
- */
+// Bypass axios's own abort check: a response already handed to the app can
+// complete even after its transport was cancelled.
+function deferredReads() {
+  const reads: { signal?: { aborted: boolean }; reply: (ok: boolean) => void }[] = [];
+  vi.spyOn(api, "get").mockImplementation(
+    (_url, config) =>
+      new Promise((resolve) => {
+        reads.push({ signal: config?.signal, reply: (ok) => resolve({ data: { ok } }) });
+      }),
+  );
+  return reads;
+}
+
 const asOk = (value: unknown) => value as { ok: boolean };
 
 describe("shared snapshot requests", () => {
@@ -71,6 +84,190 @@ describe("shared snapshot requests", () => {
     const resource = useResource(path, asOk, { cache: true });
     return <span>{resource.error ?? String(resource.data?.ok ?? "none")}</span>;
   }
+
+  it("rejects late reads started before and during a write, even if they ignore abort", async () => {
+    const reads = deferredReads();
+    let finishWrite!: () => void;
+    api.defaults.adapter = (config) =>
+      new Promise((resolve) => {
+        finishWrite = () => resolve(response({}, config));
+      });
+    const before = renderHook(() => useResource("/models", asOk));
+    const write = api.patch("/models/example", { enabled: true });
+    await waitFor(() => expect(finishWrite).toBeTypeOf("function"));
+    const during = renderHook(() => useResource("/models?site=cn", asOk));
+    await act(async () => {
+      finishWrite();
+      await write;
+      before.result.current.reload();
+      during.result.current.reload();
+    });
+    expect(reads).toHaveLength(4);
+    await act(async () => {
+      reads[2].reply(true);
+      reads[3].reply(true);
+    });
+    await act(async () => {
+      reads[1].reply(false);
+      reads[0].reply(false);
+    });
+    expect(before.result.current.data).toEqual({ ok: true });
+    expect(during.result.current.data).toEqual({ ok: true });
+    expect(sharedSnapshot("/models")?.data).toEqual({ ok: true });
+    expect(sharedSnapshot("/models?site=cn")?.data).toEqual({ ok: true });
+  });
+
+  it("recovers a shared first load interrupted by an unrelated write exactly once", async () => {
+    let reads = 0;
+    api.defaults.adapter = (config) => {
+      if (config.method === "patch") return Promise.resolve(response({}, config));
+      reads += 1;
+      if (reads > 1) return Promise.resolve(response({ ok: true }, config));
+      return new Promise((_resolve, reject) => {
+        onAbort(config, () => reject(new AxiosError("canceled", "ERR_CANCELED", config)));
+      });
+    };
+    const first = renderHook(() => useResource("/credentials", asOk));
+    const second = renderHook(() => useResource("/credentials", asOk));
+    await waitFor(() => expect(reads).toBe(1));
+    await act(async () => {
+      await api.patch("/settings", { revision: 1 });
+    });
+    await waitFor(() => expect(first.result.current.data).toEqual({ ok: true }));
+    expect(second.result.current).toMatchObject({
+      data: { ok: true },
+      loading: false,
+      error: null,
+    });
+    expect(reads).toBe(2);
+  });
+
+  it("skips recovery for unmounted readers and readers still showing data", async () => {
+    api.defaults.adapter = (config) => Promise.resolve(response({}, config));
+    const reads = deferredReads();
+    rememberSnapshot("/credentials", { ok: true });
+    const cached = renderHook(() => useResource("/credentials", asOk));
+    act(() => cached.result.current.reload());
+    const abandoned = renderHook(() => useResource("/keys", asOk));
+    await api.patch("/settings", { revision: 1 });
+    abandoned.unmount();
+    await act(async () => {
+      reads[0].reply(false);
+      reads[1].reply(false);
+    });
+    expect(cached.result.current).toMatchObject({
+      data: { ok: true },
+      refreshing: false,
+      error: null,
+    });
+    expect(reads).toHaveLength(2);
+    expect(sharedSnapshot("/credentials")).toBeNull();
+  });
+
+  it("reuses another reader's replacement and never revives a cancelled session", async () => {
+    api.defaults.adapter = (config) => Promise.resolve(response({}, config));
+    useSession.setState({ status: "authenticated", csrf: "first" });
+    const reads = deferredReads();
+    const old = renderHook(() => useResource("/credentials", asOk));
+    const pending = renderHook(() => useResource("/keys", asOk));
+    await api.patch("/settings", { revision: 1 });
+    renderHook(() => useResource("/credentials", asOk));
+    await act(async () => reads[2].reply(true));
+    await act(async () => reads[0].reply(false));
+    expect(old.result.current.data).toEqual({ ok: true });
+    useSession.setState({ status: "anonymous", csrf: null });
+    useSession.setState({ status: "authenticated", csrf: "second" });
+    await act(async () => reads[1].reply(false));
+    expect(pending.result.current.data).toBeNull();
+    expect(sharedSnapshot("/keys")).toBeNull();
+    expect(reads).toHaveLength(3);
+  });
+
+  it("cannot release another reader's replacement request when an old view unmounts", async () => {
+    const reads = deferredReads();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
+    const old = renderHook(() => useResource("/models", asOk));
+    await act(async () => reads[0].reply(false));
+    const next = renderHook(() => useResource("/models", asOk, { ttlMs: 0 }));
+    old.unmount();
+    // Cross the last-release grace period before delivering the replacement.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reads[1].signal?.aborted).toBe(false);
+    await act(async () => reads[1].reply(true));
+    expect(next.result.current.data).toEqual({ ok: true });
+  });
+
+  it("retires only the invalidated prefix and drops late data across a session change", async () => {
+    useSession.setState({ status: "authenticated", csrf: "first" });
+    const reads = deferredReads();
+    const models = renderHook(() => useResource("/models?site=cn", asOk));
+    const other = renderHook(() => useResource("/credentials", asOk));
+    invalidateSnapshots("/models");
+    expect(reads[0].signal?.aborted).toBe(true);
+    expect(reads[1].signal?.aborted).toBe(false);
+    await act(async () => {
+      reads[0].reply(true);
+      reads[1].reply(true);
+    });
+    expect(models.result.current).toMatchObject({ data: null, refreshing: false, error: null });
+    expect(sharedSnapshot("/models?site=cn")).toBeNull();
+    expect(other.result.current.data).toEqual({ ok: true });
+    act(() => models.result.current.reload());
+    useSession.setState({ status: "anonymous", csrf: null });
+    useSession.setState({ status: "authenticated", csrf: "second" });
+    await act(async () => reads[2].reply(true));
+    expect(models.result.current.data).toBeNull();
+    expect(sharedSnapshot("/models?site=cn")).toBeNull();
+    expect(sharedSnapshot("/credentials")).toBeNull();
+  });
+
+  it("normalizes each fresh seed once and only forces the requested reload", async () => {
+    const reads = deferredReads();
+    const normalize = vi.fn(asOk);
+    rememberSnapshot("/first", { ok: true });
+    rememberSnapshot("/second", { ok: false });
+    const { result, rerender } = renderHook(
+      (path) => useResource(path, normalize, { cache: true }),
+      { initialProps: "/first" },
+    );
+    rerender("/first");
+    expect(result.current).toMatchObject({ data: { ok: true }, refreshing: false });
+    expect(normalize).toHaveBeenCalledTimes(1);
+    expect(reads).toHaveLength(0);
+    act(() => result.current.reload());
+    expect(result.current).toMatchObject({ data: { ok: true }, refreshing: true, loading: false });
+    expect(normalize).toHaveBeenCalledTimes(1);
+    await act(async () => reads[0].reply(true));
+    rerender("/second");
+    expect(result.current).toMatchObject({ data: { ok: false }, refreshing: false });
+    expect(normalize).toHaveBeenCalledTimes(3);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("shares one live read but keeps inline projections independent of the fetch", async () => {
+    const reads = deferredReads();
+    const first = renderHook(() => useResource("/shared", asOk));
+    const second = renderHook(
+      (invert) => useResource("/shared", (raw) => asOk(raw).ok !== invert),
+      { initialProps: false },
+    );
+    first.unmount();
+    await act(async () => reads[0].reply(true));
+    expect(second.result.current.data).toBe(true);
+    second.rerender(true);
+    expect(second.result.current.data).toBe(false);
+    expect(reads).toHaveLength(1);
+  });
+
+  it("reports invalid cached payloads through the resource error and allows retry", async () => {
+    const reads = deferredReads();
+    rememberSnapshot("/malformed", []);
+    const { result } = renderHook(() => useResource("/malformed", object, { cache: true }));
+    expect(result.current.error).toContain("格式");
+    act(() => result.current.reload());
+    await act(async () => reads[0].reply(true));
+    expect(result.current).toMatchObject({ data: { ok: true }, error: null });
+  });
 
   it("survives the StrictMode mount/cleanup/mount pass with one request", async () => {
     // StrictMode mounts the effect, immediately cleans it up, then mounts it again.

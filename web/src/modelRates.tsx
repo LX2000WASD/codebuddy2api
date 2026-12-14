@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, errorMessage, object, type ModelRule, type RecordValue } from "./api";
+import { t, useT } from "./i18n";
 import { jobResponse, useJobPolling, type Job } from "./jobs";
 import { formatTokens } from "./modelMetadata";
 import m from "./models.module.scss";
-import { Button, Cluster, Field, Input } from "./ui";
+import { Button, Cluster, Field, Icon, Input } from "./ui";
 import { profileLabel } from "./values";
 
 export type Measured = {
@@ -61,13 +62,14 @@ export function formatEstimate(value: number): string {
 export function measuredNote(detail: RateDetail): string {
   const measured = detail.measured;
   if (!measured) return "";
-  const average = measured.avg_credit != null ? `，平均 ≈${measured.avg_credit} 积分/次` : "";
-  return (
-    `上游目录声明 ${detail.declared ?? 0}x，但对该模型实际扣费（近 7 天 ${measured.charged}/${measured.samples} 次计费${average}）；` +
-    (measured.rate != null
-      ? "倍率来自探测：同一请求对照本产品已声明倍率的参考模型折算"
-      : "日常流量多命中会话缓存，单次扣费不能折算倍率；点「一键探测倍率」测出")
-  );
+  const samples = t("models.rate.samples", {
+    rate: detail.declared == null ? t("models.cap.unknown") : formatEstimate(detail.declared),
+    charged: measured.charged,
+    samples: measured.samples,
+    average:
+      measured.avg_credit == null ? "" : t("models.rate.average", { credit: measured.avg_credit }),
+  });
+  return `${samples} ${t(measured.rate != null ? "models.rate.estimated" : "models.rate.notEstimated")}`;
 }
 
 export type OutputProbe = {
@@ -78,40 +80,60 @@ export type OutputProbe = {
   tested_at: string;
 };
 
-/** Measured output limits written by scripts/probe_max_tokens.py; empty when never probed. */
-export function useOutputProbes(): Record<string, OutputProbe> {
-  const [probes, setProbes] = useState<Record<string, OutputProbe>>({});
+const noProbes: Record<string, OutputProbe> = {};
+
+/** Read the saved measurements only when the output column or a detail drawer needs them. */
+export function useOutputProbes(enabled = true): Record<string, OutputProbe> {
+  const [probes, setProbes] = useState<Record<string, OutputProbe> | null>(null);
   useEffect(() => {
+    if (!enabled || probes) return;
+    const controller = new AbortController();
     void api
-      .get("/models/output-probes")
+      .get("/models/output-probes", { signal: controller.signal })
       .then((response) => {
+        if (controller.signal.aborted) return;
         const raw = object(response.data).probes;
-        setProbes(raw && typeof raw === "object" ? (raw as Record<string, OutputProbe>) : {});
+        setProbes(raw && typeof raw === "object" ? (raw as Record<string, OutputProbe>) : noProbes);
       })
       .catch(() => {
-        // 实测标注只是叠加信息，读取失败时最大输出列退回声称值。
+        // The declared window remains available when saved measurements are unavailable.
       });
-  }, []);
-  return probes;
+    return () => controller.abort();
+  }, [enabled, probes]);
+  return probes ?? noProbes;
 }
 
-export function OutputProbeNote({ probe }: { probe: OutputProbe | undefined }) {
+export function OutputProbeNote({
+  probe,
+  full = false,
+}: {
+  probe: OutputProbe | undefined;
+  full?: boolean;
+}) {
   if (!probe) return null;
+  const { claimed, measured } = probe;
   const tip = [
-    `声称 ${probe.claimed ? formatTokens(probe.claimed) : "?"}`,
-    `实测 ${probe.measured ? formatTokens(probe.measured) : "?"}`,
+    t("models.probe.claimed", { value: claimed ? formatTokens(claimed) : "?" }),
+    t("models.probe.measured", { value: measured ? formatTokens(measured) : "?" }),
     probe.note,
-    probe.tested_at && `探测于 ${probe.tested_at}`,
+    probe.tested_at && t("models.probe.date", { date: probe.tested_at }),
   ]
     .filter(Boolean)
     .join(" · ");
-  const { claimed, measured } = probe;
+  if (full) return <p className={m.note}>{tip}</p>;
   if (measured && claimed && probe.verdict === "clamped" && measured < claimed) {
     const times = claimed / measured;
     return (
       <span className={m.probeNote} title={tip}>
-        <strong className={m.probeClamped}>{formatTokens(measured)} ⚠</strong>
-        <small>钳制 {times >= 10 ? Math.round(times) : Math.round(times * 10) / 10}×</small>
+        <strong className={m.probeClamped}>
+          <Icon name="alert" size="xs" />
+          {formatTokens(measured)}
+        </strong>
+        <small>
+          {t("models.probe.clamped", {
+            times: times >= 10 ? Math.round(times) : Math.round(times * 10) / 10,
+          })}
+        </small>
       </span>
     );
   }
@@ -119,7 +141,8 @@ export function OutputProbeNote({ probe }: { probe: OutputProbe | undefined }) {
     return (
       <span className={m.probeNote} title={tip}>
         <strong className={m.probeOk}>
-          {formatTokens(measured)} {measured > claimed * 1.02 ? "↑" : "✓"}
+          <Icon name={measured > claimed * 1.02 ? "up" : "check"} size="xs" />
+          {t("models.probe.measured", { value: formatTokens(measured) })}
         </strong>
       </span>
     );
@@ -134,8 +157,7 @@ export function OutputProbeNote({ probe }: { probe: OutputProbe | undefined }) {
     );
   return (
     <span className={m.probeNote} title={tip}>
-      <strong className={m.probeMuted}>?</strong>
-      <small>未测出</small>
+      <small>{t("models.probe.unverified")}</small>
     </span>
   );
 }
@@ -163,10 +185,10 @@ function probeResults(rows: RecordValue[], upstream: string): ProbeResult[] {
 export type RateProbeControl = {
   job: Job | null;
   error: string | null;
-  start: (modelId?: string) => void;
+  request: (target: ModelRule | "all") => void;
 };
 
-/** Manual per-product rates and a one-request probe for one catalog model. */
+/** Manual per-product rates and a probe for one catalog model. */
 export function RateOverrideFields({
   model,
   value,
@@ -180,19 +202,30 @@ export function RateOverrideFields({
   probe?: RateProbeControl;
   disabled: boolean;
 }) {
-  const details = rateDetails(model);
-  const prices =
-    model.credits_by_profile && typeof model.credits_by_profile === "object"
-      ? (model.credits_by_profile as RecordValue)
-      : {};
-  const served = [...new Set([...Object.keys(details), ...Object.keys(prices)])].sort();
+  const t = useT();
+  const { details, prices, served } = useMemo(() => {
+    const details = rateDetails(model);
+    const prices =
+      model.credits_by_profile && typeof model.credits_by_profile === "object"
+        ? (model.credits_by_profile as RecordValue)
+        : {};
+    const served = [...new Set([...Object.keys(details), ...Object.keys(prices)])].sort();
+    return { details, prices, served };
+  }, [model]);
+  const editable = useMemo(
+    () => [...new Set([...served, ...Object.keys(model.credits_override ?? {})])],
+    [served, model.credits_override],
+  );
   const [drafts, setDrafts] = useState<Record<string, string>>(() =>
     Object.fromEntries(Object.entries(value).map(([profile, rate]) => [profile, String(rate)])),
   );
   const job = probe?.job ?? null;
   const running = job?.status === "running";
   // Results for this model, whichever job produced them; they survive closing the drawer.
-  const results = job ? probeResults(job.results, model.upstream_id ?? model.id) : [];
+  const results = useMemo(
+    () => (job ? probeResults(job.results, model.upstream_id ?? model.id) : []),
+    [job, model],
+  );
   const edit = (profile: string, text: string) => {
     setDrafts((old) => ({ ...old, [profile]: text }));
     const next = { ...value };
@@ -203,22 +236,26 @@ export function RateOverrideFields({
   };
   return (
     <fieldset className={m.formGroup}>
-      <legend>消费倍率</legend>
-      <p className={m.note}>
-        留空按上游目录或实测计费；手填后路由与 /v1/models 均以手填值为准。0 表示确认免费。
-      </p>
-      {!served.length && <p className={m.note}>当前没有账号目录提供该模型。</p>}
+      <legend>{t("models.rate.title")}</legend>
+      {!served.length && <p className={m.note}>{t("models.rate.unserved")}</p>}
+      {editable.length > 0 && <p className={m.note}>{t("models.rate.help")}</p>}
       <div className={m.formGrid}>
-        {served.map((profile) => {
+        {editable.map((profile) => {
           const detail = details[profile];
           const source = rateSource(detail);
-          const effective = finite(prices[profile]);
-          const hint =
+          const declared = source === "declared" ? finite(prices[profile]) : detail?.declared;
+          const hint = [
+            declared == null
+              ? t("models.rate.declaredUnknown")
+              : t("models.rate.declared", { rate: formatEstimate(declared) }),
             source === "measured"
-              ? `实测计费 ${detail?.measured?.rate != null ? formatEstimate(detail.measured.rate) : "倍率待估"}（目录 ${detail?.declared ?? 0}x）`
-              : effective != null
-                ? `目录 ${formatEstimate(source === "manual" ? (detail?.declared ?? effective) : effective)}`
-                : "目录倍率未知";
+              ? detail?.measured?.rate != null
+                ? t("models.rate.measured", { rate: formatEstimate(detail.measured.rate) })
+                : t("models.rate.unpriced")
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
           return (
             <Field key={profile} label={profileLabel(profile)} hint={hint}>
               <Input
@@ -227,8 +264,8 @@ export function RateOverrideFields({
                 max={1000}
                 step="any"
                 inputMode="decimal"
-                aria-label={`手填倍率 ${profileLabel(profile)}`}
-                placeholder="自动"
+                aria-label={t("models.rate.manualInput", { profile: profileLabel(profile) })}
+                placeholder={t("models.rate.auto")}
                 value={drafts[profile] ?? ""}
                 disabled={disabled}
                 onChange={(e) => edit(profile, e.target.value)}
@@ -237,26 +274,32 @@ export function RateOverrideFields({
           );
         })}
       </div>
-      {probe && (
-        <Cluster gap="2">
-          <Button
-            disabled={disabled || running || !served.length}
-            title="后台任务：每个产品发起一次 ≈8K token 对话；有扣费即为实测计费，未扣费才是真 0 倍率。关闭抽屉不影响执行"
-            onClick={() => probe.start(model.id)}
-          >
-            {running
-              ? job?.meta.scope === model.id
-                ? "探测中…"
-                : "其他探测进行中…"
-              : "一键探测倍率"}
-          </Button>
-        </Cluster>
-      )}
+      {probe &&
+        (model.embedding || model.rerank ? (
+          <p className={m.note}>{t("models.probe.unsupported")}</p>
+        ) : (
+          <Cluster gap="2">
+            <Button
+              icon="coin"
+              aria-haspopup="dialog"
+              disabled={disabled || running || !served.length}
+              title={t("models.probe.singleHint")}
+              onClick={() => probe.request(model)}
+            >
+              {running
+                ? job?.meta.scope === model.id
+                  ? t("models.probe.pending")
+                  : t("models.probe.other")
+                : t("models.probe.single")}
+            </Button>
+            <small className={m.risk}>{t("models.probe.risk")}</small>
+          </Cluster>
+        ))}
       {probe?.error && <p className={m.warning}>{probe.error}</p>}
       {results.map((row) => (
         <Cluster gap="2" key={row.profile}>
           <small className={m.muted}>
-            {profileLabel(row.profile)}：{row.message}
+            {profileLabel(row.profile)} · {row.message}
           </small>
           {row.rate != null && (
             <Button
@@ -264,7 +307,7 @@ export function RateOverrideFields({
               disabled={disabled}
               onClick={() => edit(row.profile, String(row.rate))}
             >
-              填入 {formatEstimate(row.rate)}
+              {t("models.probe.use", { rate: formatEstimate(row.rate) })}
             </Button>
           )}
         </Cluster>
@@ -277,7 +320,7 @@ export function RateOverrideFields({
 export function describeProbe(item: RecordValue, step: string | null): string {
   const model = typeof item.model === "string" ? item.model : "?";
   const profile = typeof item.profile === "string" ? profileLabel(item.profile) : "";
-  return `探测 ${model}（${profile}）${step ? ` · ${step}` : ""}`;
+  return `${t("models.probe.step", { model, profile })}${step ? ` · ${step}` : ""}`;
 }
 
 export function useRateProbeJob(onFinished: (job: Job) => void) {
@@ -288,20 +331,37 @@ export function useRateProbeJob(onFinished: (job: Job) => void) {
   const { jobs, accept } = useJobPolling(load, onFinished);
   const [error, setError] = useState<string | null>(null);
   const job = jobs.find((row) => row.status !== "idle") ?? null;
-  const start = (modelId?: string) => {
+  const [target, setTarget] = useState<ModelRule | "all" | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const confirm = () => {
+    if (!target || submitting || job?.status === "running") return;
+    setSubmitting(true);
     setError(null);
+    const path =
+      target === "all"
+        ? "/models/rate-probe"
+        : `/models/${encodeURIComponent(target.id)}/rate-probe`;
     void api
-      .post(
-        modelId ? `/models/${encodeURIComponent(modelId)}/rate-probe` : "/models/rate-probe",
-        {},
-      )
+      .post(path, {})
       .then((response) => {
         const started = jobResponse(response.data);
         accept([started]);
         // A job with nothing to probe can finish before the start request returns.
         if (started.status !== "running") onFinished(started);
       })
-      .catch((err: unknown) => setError(errorMessage(err)));
+      .catch((err: unknown) => setError(errorMessage(err)))
+      .finally(() => {
+        setSubmitting(false);
+        setTarget(null);
+      });
   };
-  return { job, error, start };
+  return {
+    job,
+    error,
+    target,
+    request: setTarget,
+    cancel: () => setTarget(null),
+    confirm,
+    submitting,
+  };
 }

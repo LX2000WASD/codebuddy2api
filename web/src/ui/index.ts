@@ -34,6 +34,7 @@ export { IconButton, type IconButtonProps } from "./IconButton";
 export { Input, type InputProps } from "./Input";
 export {
   Cluster,
+  ConsoleLink,
   Grid,
   Page,
   Split,
@@ -62,7 +63,7 @@ export { SearchInput, type SearchInputProps } from "./SearchInput";
 export { Segmented, type SegmentedOption, type SegmentedProps } from "./Segmented";
 export { Select, type SelectProps } from "./Select";
 export { compareValues, nextSort, sortRows, type SortValue } from "./sort";
-export { Stat, type StatProps, type StatTone } from "./Stat";
+export { Stat, StatGrid, type StatProps, type StatTone } from "./Stat";
 export { Switch, type SwitchProps } from "./Switch";
 export {
   Table,

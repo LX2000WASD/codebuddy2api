@@ -43,7 +43,6 @@ function Overlay({
   const exiting = useExiting();
   const ref = useRef<HTMLDialogElement>(null);
   const outside = useRef(false);
-  const escaped = useRef(false);
   const id = useId();
 
   useEffect(() => {
@@ -86,16 +85,19 @@ function Overlay({
         if (dismiss) requestClose();
       }}
       onKeyDown={(event) => {
-        if (event.key !== "Escape") return;
-        escaped.current = true;
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        // With reduced motion the top dialog can unmount on this keydown.
+        // Do not let the browser's subsequent cancel close the editor underneath.
+        event.preventDefault();
+        event.stopPropagation();
         requestClose();
       }}
       onCancel={(event) => {
         // Keep the browser from tearing the dialog down itself: the exit animation and the
         // scroll-lock bookkeeping both live in the React tree.
         event.preventDefault();
-        if (!escaped.current) requestClose();
-        escaped.current = false;
+        event.stopPropagation();
+        requestClose();
       }}
     >
       <section className={s.surface} inert={exiting}>

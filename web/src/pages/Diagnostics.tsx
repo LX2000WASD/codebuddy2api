@@ -14,6 +14,7 @@ import {
   Split,
   Stack,
   Stat,
+  StatGrid,
   Table,
   nextSort,
   sortRows,
@@ -22,6 +23,7 @@ import {
   type TableSort,
 } from "../ui";
 import { profileLabel } from "../values";
+import { credentialHealthLabel, needsAttention } from "../credentialHealth";
 import { Countdown, FreshnessHint } from "../components";
 import { useNow } from "../hooks";
 import { useFusionResource } from "../fusion/client";
@@ -45,9 +47,6 @@ function normalizeDiagnostic(value: unknown): DiagnosticResponse {
     throw new Error(t("fusion.diagnostics.missingLists"));
   return data as DiagnosticResponse;
 }
-
-const healthTone = (health: string) =>
-  health === "ready" ? "good" : health === "disabled" ? "neutral" : "warn";
 
 /**
  * The breaker deadline as epoch seconds, or null when there is none.
@@ -112,10 +111,17 @@ function accountColumns(t: ReturnType<typeof useT>): TableColumn<DiagnosticAccou
       header: t("fusion.diagnostics.colStatus"),
       sortable: true,
       cell: (account) => (
-        <>
-          <Badge tone={healthTone(account.health)}>{text(account.health)}</Badge>
-          {account.paused && <Badge tone="neutral">{t("fusion.common.paused")}</Badge>}
-        </>
+        <Badge
+          tone={
+            needsAttention(account)
+              ? "warn"
+              : account.enabled && !account.paused && account.health === "ready"
+                ? "good"
+                : "neutral"
+          }
+        >
+          {credentialHealthLabel(account)}
+        </Badge>
       ),
     },
     {
@@ -143,7 +149,13 @@ function accountColumns(t: ReturnType<typeof useT>): TableColumn<DiagnosticAccou
       header: t("fusion.diagnostics.colDisabledReason"),
       cell: (account) => (
         <>
-          {account.disabled_reason && <small>{account.disabled_reason}</small>}
+          {account.disabled_reason && (
+            <small>
+              {account.disabled_reason === credentialHealthLabel(account)
+                ? "—"
+                : account.disabled_reason}
+            </small>
+          )}
           {account.sync_error && (
             <small>{t("fusion.diagnostics.syncFailed", { message: account.sync_error })}</small>
           )}
@@ -162,7 +174,9 @@ function accountColumns(t: ReturnType<typeof useT>): TableColumn<DiagnosticAccou
           {!account.disabled_reason &&
             !account.sync_error &&
             account.transport_penalty_remaining <= 0 &&
-            account.transport_fails <= 0 && <small>{t("fusion.common.normal")}</small>}
+            account.transport_fails <= 0 && (
+              <small>{needsAttention(account) ? "—" : t("fusion.common.normal")}</small>
+            )}
         </>
       ),
     },
@@ -241,7 +255,7 @@ function lockColumns(t: ReturnType<typeof useT>): TableColumn<ModelLock>[] {
 
 const ACCOUNT_VALUES: Record<string, SortValue<DiagnosticAccount>> = {
   account: (account) => account.name,
-  status: (account) => account.health,
+  status: credentialHealthLabel,
   cooldowns: (account) => account.model_cooldowns.length,
 };
 const ACCOUNT_DESC_FIRST = new Set(["cooldowns"]);
@@ -324,7 +338,7 @@ export function Diagnostics() {
         <Skeleton variant="card" label={t("fusion.diagnostics.statusLoading")} />
       ) : status.data ? (
         <>
-          <Grid min="sm" gap="3">
+          <StatGrid>
             <Stat
               label={t("fusion.diagnostics.pool")}
               value={t("fusion.diagnostics.poolValue", {
@@ -341,6 +355,7 @@ export function Diagnostics() {
             <Stat
               label={t("fusion.diagnostics.servable")}
               value={status.data.pool.servable ? t("fusion.common.yes") : t("fusion.common.no")}
+              tone={status.data.pool.servable ? "good" : "bad"}
               icon="shield"
             />
             <Stat
@@ -350,7 +365,7 @@ export function Diagnostics() {
               })}
               icon="chart"
             />
-          </Grid>
+          </StatGrid>
           <Split
             aside={
               <Panel title={t("fusion.diagnostics.subsystems")}>

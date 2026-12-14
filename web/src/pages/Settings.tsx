@@ -1,29 +1,16 @@
-import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
-import { Link, useLocation, useNavigate } from "react-router";
-import { api, errorMessage, list, object, text, useResource, type RecordValue } from "../api";
-// The generic record renderer lives in values.tsx; components.tsx only re-exports it, and
-// that module is on its way out with the old stylesheet.
-import { Fields } from "../values";
-import { t } from "../i18n";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useInRouterContext, useLocation, useNavigate } from "react-router";
 import {
-  Badge,
-  Button,
-  Cluster,
-  Drawer,
-  DrawerPresence,
-  Empty,
-  ErrorNotice,
-  Field,
-  Icon,
-  Input,
-  Page,
-  Panel,
-  Select,
-  Skeleton,
-  Stack,
-  Switch,
-  Toolbar,
-} from "../ui";
+  api,
+  errorMessage,
+  list,
+  object,
+  statusOf,
+  text,
+  useResource,
+  type RecordValue,
+} from "../api";
+import { chooseLanguage, serverPreference, t, useLang, useT, type MessageKey } from "../i18n";
 import {
   CONFIRM_PHRASE,
   GROUPS,
@@ -38,9 +25,35 @@ import {
   pendingRestart,
   publishPendingRestart,
   type GroupKey,
+  type SettingMeta,
 } from "../settingsSchema";
+import {
+  Badge,
+  Button,
+  Cluster,
+  ConsoleLink,
+  Drawer,
+  DrawerPresence,
+  Empty,
+  ErrorNotice,
+  Field,
+  Icon,
+  Input,
+  Page,
+  SearchInput,
+  Select,
+  Skeleton,
+  Stack,
+  Switch,
+  Toolbar,
+  notify,
+  useUrlParams,
+  writeUrlParams,
+} from "../ui";
+import { Fields } from "../values";
 import { AccountPanel } from "./Account";
-import s from "./system.module.scss";
+import s from "./Settings.module.scss";
+
 type Setting = {
   key: string;
   value: unknown;
@@ -53,55 +66,60 @@ type Setting = {
   min?: number;
   max?: number;
   locked: boolean;
-  /** Environment variable that sets this key. Absent for secrets and unset keys. */
   env?: string;
 };
-const sourceLabels: Record<string, string> = {
-  cli: "命令行",
-  environment: "环境变量",
-  env: "环境变量",
-  dotenv: ".env 文件",
-  generated: "本地默认密钥",
-  management: "管理界面",
-  default: "默认值",
-  internal: "内置",
+
+type Entry = {
+  item: Setting;
+  meta: SettingMeta;
+  label: string;
+  help: string;
+  search: string;
 };
-const modeLabels: Record<string, string> = {
-  hot: "即时生效",
-  restart: "重启后生效",
-  startup: "启动时设置",
-  readonly: "只读",
+type Section = { title: string; entries: Entry[] };
+type Tab = GroupKey | "account";
+
+const sourceLabels: Record<string, MessageKey> = {
+  cli: "keys.origin.cli",
+  environment: "keys.origin.environment",
+  env: "keys.origin.environment",
+  dotenv: "cfg.dotenv",
+  generated: "cfg.generated",
+  management: "cfg.management",
+  default: "cfg.default",
+  internal: "cfg.internal",
 };
-/** Why a value cannot be edited here. */
-const lockReasons: Record<string, string> = {
-  cli: "由启动命令行参数锁定，请在启动配置中修改后重启。",
-  environment: "由环境变量锁定，请修改启动配置后重启。",
-  env: "由环境变量锁定，请修改启动配置后重启。",
-  dotenv: "由 .env 文件锁定，请修改该文件后重启。",
-  internal: "运行时快照，随进程状态变化，不可修改。",
+const modeLabels: Record<string, MessageKey> = {
+  hot: "cfg.hot",
+  restart: "cfg.restart",
+  startup: "cfg.startup",
+  readonly: "cfg.readonly",
+};
+const lockReasons: Record<string, MessageKey> = {
+  cli: "cfg.lockCli",
+  environment: "cfg.lockEnv",
+  env: "cfg.lockEnv",
+  dotenv: "cfg.lockDotenv",
+  internal: "cfg.lockInternal",
 };
 
-/**
- * The sentence shown for a locked row. Naming the variable is the whole point: "set by
- * the environment" leaves the operator hunting through compose files, while
- * "set by CODEBUDDY2API_MAX_CONCURRENT" is directly actionable.
- */
-function lockReason(item: Setting): string {
-  const base = lockReasons[item.source] ?? "请在启动配置中修改。";
-  return item.env ? `由环境变量 ${item.env} 锁定，请修改启动配置后重启。` : base;
+function lockReason(item: Setting) {
+  if (item.env && (item.source === "environment" || item.source === "env")) {
+    return t("cfg.lockVariable", { env: item.env });
+  }
+  if (item.env && item.source === "dotenv") return t("cfg.lockFileVariable", { env: item.env });
+  return t(lockReasons[item.source] ?? "cfg.lockStartup");
 }
+
 function displayValue(value: unknown) {
-  return typeof value === "boolean" ? (value ? "开启" : "关闭") : text(value);
+  if (typeof value === "boolean") return t(value ? "cfg.on" : "cfg.off");
+  return value === "" ? t("cfg.blank") : text(value);
 }
-function normalize(value: unknown): {
-  revision: number;
-  items: Setting[];
-  audit: RecordValue;
-  session: RecordValue;
-} {
-  const d = object(value);
-  if (typeof d.revision !== "number") throw new Error("设置响应缺少 revision");
-  const items = list(d.items).map((item) => {
+
+function normalize(value: unknown) {
+  const data = object(value, t("nav.settings"));
+  if (typeof data.revision !== "number") throw new Error(t("cfg.invalid"));
+  const items: Setting[] = list(data.items, t("nav.settings")).map((item) => {
     if (
       typeof item.key !== "string" ||
       typeof item.locked !== "boolean" ||
@@ -111,224 +129,305 @@ function normalize(value: unknown): {
       !("value" in item) ||
       !("stored" in item)
     )
-      throw new Error("设置 schema 字段不完整");
+      throw new Error(t("cfg.invalid"));
+    const sensitive = ["secret", "paths", "path"].includes(item.type);
     return {
       key: item.key,
-      value: item.value,
-      stored: item.stored,
+      value: sensitive ? null : item.value,
+      stored: sensitive ? null : item.stored,
       source: item.source,
       mode: item.mode,
       type: item.type,
       label: typeof item.label === "string" ? item.label : item.key,
-      locked: item.locked,
+      locked: sensitive || item.locked,
       choices: Array.isArray(item.choices) ? item.choices : undefined,
       min: typeof item.min === "number" ? item.min : undefined,
       max: typeof item.max === "number" ? item.max : undefined,
-      env: typeof item.env === "string" && item.env ? item.env : undefined,
+      env: !sensitive && typeof item.env === "string" ? item.env : undefined,
     };
   });
   return {
-    revision: d.revision,
+    revision: data.revision,
     items,
-    audit: object(d.audit, "审计状态"),
-    session: object(d.session ?? {}, "会话存储状态"),
+    audit: object(data.audit, t("cfg.section.audit")),
+    session: object(data.session ?? {}, t("cfg.sessions")),
   };
 }
-type Entry = { item: Setting; section: string; risk: string };
-type Bucket = { group: GroupKey; entries: Entry[] };
 
-/**
- * Group every non-retired key by domain. Unknown keys land in "other" instead of
- * disappearing, so a backend that grows a new knob still shows it somewhere.
- */
-function bucket(items: Setting[]): Bucket[] {
-  const buckets: Bucket[] = GROUPS.map(({ key }) => ({ group: key, entries: [] }));
-  const index = new Map(buckets.map((b) => [b.group, b]));
+// Index once per schema and language, not on each edit. Unknown keys stay searchable.
+function indexSettings(items: Setting[], english: boolean) {
+  const entries = new Map<string, Entry>();
+  const groups = new Map<GroupKey, Entry[]>();
   for (const item of items) {
     if (isRetired(item.key)) continue;
     const meta = metaFor(item.key);
-    index.get(meta.group)?.entries.push({ item, section: meta.section ?? "", risk: meta.risk });
+    const title = meta.group === "other" ? item.label : t(`cfg.name.${item.key}`);
+    const label = english || item.label === item.key ? title : item.label;
+    const help = meta.group === "other" ? "" : t(`cfg.help.${item.key}`);
+    const search = [
+      item.key,
+      item.label,
+      title,
+      help,
+      item.env,
+      t(`cfg.group.${meta.group}`),
+      meta.section && t(meta.section),
+      ...(meta.aliases ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    const entry = { item, meta, label, help, search };
+    entries.set(item.key, entry);
+    const group = groups.get(meta.group);
+    if (group) group.push(entry);
+    else groups.set(meta.group, [entry]);
   }
-  return buckets.filter((b) => b.entries.length > 0);
+  const buckets = GROUPS.flatMap((group) => {
+    const rows = groups.get(group);
+    return rows ? [{ group, title: t(`cfg.group.${group}`), rows }] : [];
+  });
+  return { entries, buckets };
 }
-function sectionsOf(entries: Entry[]): { title: string; entries: Entry[] }[] {
-  const order: string[] = [];
-  const grouped = new Map<string, Entry[]>();
-  for (const entry of entries) {
-    if (!grouped.has(entry.section)) {
-      grouped.set(entry.section, []);
-      order.push(entry.section);
-    }
-    grouped.get(entry.section)?.push(entry);
+
+function sectionsOf(rows: Entry[]): Section[] {
+  const sections = new Map<string, Section>();
+  for (const row of rows) {
+    const title = row.meta.section ? t(row.meta.section) : t("cfg.group.other");
+    const section = sections.get(title);
+    if (section) section.entries.push(row);
+    else sections.set(title, { title, entries: [row] });
   }
-  return order.map((title) => ({ title, entries: grouped.get(title) ?? [] }));
+  return Array.from(sections.values());
 }
-function matches(item: Setting, query: string) {
-  if (!query) return true;
-  const meta = metaFor(item.key);
-  const haystack = [item.key, item.label, meta.help ?? "", ...(meta.aliases ?? [])]
-    .join(" ")
-    .toLowerCase();
-  return query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean)
-    .every((term) => haystack.includes(term));
-}
-function CopyCommand({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
+
+// The native form can only validate mounted controls. A draft can span collapsed
+// sections and multiple domains, so check every changed number before any PATCH.
+function invalidNumber(item: Setting, value: unknown) {
+  if (!["integer", "int", "number", "float"].includes(item.type)) return false;
   return (
-    <Button
-      size="sm"
-      onClick={() => {
-        void navigator.clipboard?.writeText(command).then(() => {
-          setCopied(true);
-          window.setTimeout(() => setCopied(false), 2000);
-        });
-      }}
-    >
-      {copied ? "已复制" : "复制命令"}
-    </Button>
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    (item.min !== undefined && value < item.min) ||
+    (item.max !== undefined && value > item.max) ||
+    (["integer", "int"].includes(item.type) && !Number.isInteger(value)) ||
+    (item.key === "responses_projection_max_bytes" && value !== 0 && value < 256)
   );
 }
 
-/**
- * One setting: what the key does on the left, its control on the right.
- *
- * The control is named through `aria-labelledby` pointing at the row's own title
- * rather than a wrapping Field: the visible title is already on screen, and repeating it
- * above the control would print the same words twice. A Field is the right shape when the
- * label belongs *on* the control (the confirmation phrase below); a settings row is a
- * definition list, so the title names the control and key/help/badges stay beside it.
- */
-function SettingRow({
-  entry,
-  value,
-  onChange,
-}: {
-  entry: Entry;
-  value: unknown;
-  onChange: (value: unknown) => void;
-}) {
-  const { item, risk } = entry;
-  const meta = metaFor(item.key);
-  const elsewhere = MANAGED_ELSEWHERE[item.key];
-  const titleId = useId();
-  const knownType = [
-    "boolean",
-    "bool",
-    "integer",
-    "int",
-    "number",
-    "float",
-    "string",
-    "str",
-  ].includes(item.type);
-  const numeric = ["integer", "int", "number", "float"].includes(item.type);
-  const boolean = ["boolean", "bool"].includes(item.type);
-  const concealed = item.locked && ["secret", "paths", "path"].includes(item.type);
-  const pendingValue =
-    item.stored !== null && item.stored !== undefined && item.stored !== item.value;
-  const human = humanValue(meta.unit, item.locked ? item.value : value);
-
-  let body: ReactNode;
-  if (elsewhere) {
-    body = (
-      <>
-        <p className={s.note}>
-          当前值：{displayValue(item.value)}。这个开关属于模型域，改在这里会同时影响所有模型，
-          所以只在模型页提供编辑。
-        </p>
-        <Link className={s.link} to={elsewhere.href}>
-          {elsewhere.label}
-        </Link>
-      </>
-    );
-  } else if (item.locked) {
-    body = <p className={s.note}>{lockReason(item)}</p>;
-  } else if (!knownType && !item.choices) {
-    body = <p className={s.note}>此项暂不支持编辑。</p>;
-  } else {
-    body = (
-      <>
-        {item.choices ? (
-          <Select
-            label={item.label}
-            value={JSON.stringify(value)}
-            onChange={(next) => onChange(JSON.parse(next) as unknown)}
-          >
-            {!item.choices.some((choice) => JSON.stringify(choice) === JSON.stringify(value)) && (
-              <option value={JSON.stringify(value)} disabled>
-                {text(value)}
-              </option>
-            )}
-            {item.choices.map((choice) => (
-              <option value={JSON.stringify(choice)} key={JSON.stringify(choice)}>
-                {text(choice)}
-              </option>
-            ))}
-          </Select>
-        ) : boolean ? (
-          <span className={s.switchRow}>
-            <Switch label={item.label} checked={value === true} onChange={onChange} />
-            <span className={s.switchLabel}>{displayValue(value === true)}</span>
-          </span>
-        ) : (
-          <Input
-            aria-labelledby={titleId}
-            type={numeric ? "number" : "text"}
-            value={value === null || value === undefined ? "" : text(value)}
-            min={item.min}
-            max={item.max}
-            step={["int", "integer"].includes(item.type) ? 1 : "any"}
-            required={numeric}
-            onChange={(event) =>
-              onChange(
-                numeric
-                  ? event.target.value === ""
-                    ? ""
-                    : Number(event.target.value)
-                  : event.target.value,
-              )
-            }
-          />
-        )}
-        {human && <span className={s.note}>{human}</span>}
-      </>
-    );
+function RestartNotice({ keys }: { keys: string[] }) {
+  const t = useT();
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(RESTART_COMMAND);
+      notify({ key: "restart-command", tone: "good", title: t("cfg.commandCopied") });
+    } catch {
+      notify({ key: "restart-command", tone: "bad", title: t("cfg.copyFailed") });
+    }
   }
   return (
-    <div className={s.setting} data-key={item.key}>
-      <div className={s.describe}>
-        <strong className={s.name} id={titleId}>
-          {item.label}
-        </strong>
-        <code className={s.key}>{item.key}</code>
-        {meta.help && <small className={s.help}>{meta.help}</small>}
-        <Cluster gap="1">
-          <Badge>{sourceLabels[item.source] ?? "未知来源"}</Badge>
-          <Badge tone={item.mode === "hot" ? "good" : "warn"}>
-            {modeLabels[item.mode] ?? "生效方式未知"}
-          </Badge>
-          {risk !== "p2" && (
-            <Badge tone={RISK_TONE[risk as "p0" | "p1"]}>{RISK_LABEL[risk as "p0" | "p1"]}</Badge>
-          )}
-          {item.locked && item.source !== "internal" && <Badge tone="warn">外部锁定</Badge>}
-        </Cluster>
-        {!concealed && (item.locked || pendingValue) && (
-          <small className={s.note}>
-            当前生效：{displayValue(item.value)}
-            {human && `（${human}）`}
-          </small>
-        )}
-        {!concealed && pendingValue && (
-          <small className={s.note}>已保存：{displayValue(item.stored)}</small>
-        )}
-      </div>
-      <div className={s.control}>{body}</div>
+    <div className={s.notice} role="status">
+      <Cluster>
+        <Icon name="alert" size="sm" />
+        <strong>{t("cfg.pending", { n: keys.length })}</strong>
+        <code>{keys.join(", ")}</code>
+      </Cluster>
+      <p>{t(RESTART_HINT)}</p>
+      <Cluster>
+        <code>{RESTART_COMMAND}</code>
+        <Button size="sm" onClick={() => void copy()}>
+          {t("cfg.copyCommand")}
+        </Button>
+      </Cluster>
     </div>
   );
 }
+
+function SettingRow({
+  entry,
+  values,
+  dependency,
+  update,
+}: {
+  entry: Entry;
+  values: RecordValue;
+  dependency?: Entry;
+  update: (entry: Entry, value: unknown) => void;
+}) {
+  const t = useT();
+  const { item, label, meta, help } = entry;
+  const titleId = useId();
+  const elsewhere = Object.hasOwn(MANAGED_ELSEWHERE, item.key)
+    ? MANAGED_ELSEWHERE[item.key]
+    : undefined;
+  const concealed = ["secret", "paths", "path"].includes(item.type);
+  const locked = item.locked || concealed || item.mode === "readonly";
+  const numeric = ["integer", "int", "number", "float"].includes(item.type);
+  const dirty = Object.hasOwn(values, item.key);
+  const original = item.stored ?? item.value;
+  const value = dirty ? values[item.key] : original;
+  const invalid = dirty && invalidNumber(item, value);
+  const pending = item.stored != null && item.stored !== item.value;
+  const human = humanValue(meta.unit, locked ? item.value : value);
+  const dependencyOff =
+    dependency &&
+    !(dependency.item.locked
+      ? dependency.item.value
+      : (values[dependency.item.key] ?? dependency.item.stored ?? dependency.item.value));
+  const change = (next: unknown) => update(entry, next);
+
+  let control: ReactNode;
+  if (locked) {
+    control = (
+      <>
+        <span className={s.subtle}>{lockReason(item)}</span>
+        {elsewhere && (
+          <ConsoleLink className={s.link} href={elsewhere.href}>
+            {t(elsewhere.label)}
+          </ConsoleLink>
+        )}
+      </>
+    );
+  } else if (elsewhere) {
+    control = (
+      <ConsoleLink className={s.link} href={elsewhere.href}>
+        {t(elsewhere.label)}
+      </ConsoleLink>
+    );
+  } else if (item.choices) {
+    control = (
+      <Select
+        label={label}
+        value={JSON.stringify(value)}
+        onChange={(next) => change(JSON.parse(next) as unknown)}
+      >
+        {!item.choices.includes(value) && (
+          <option value={JSON.stringify(value)} disabled>
+            {text(value)}
+          </option>
+        )}
+        {item.choices.map((choice) => (
+          <option value={JSON.stringify(choice)} key={JSON.stringify(choice)}>
+            {text(choice)}
+          </option>
+        ))}
+      </Select>
+    );
+  } else if (item.type === "bool" || item.type === "boolean") {
+    control = (
+      <Cluster>
+        <Switch label={label} checked={value === true} onChange={change} />
+        <span className={s.subtle}>{displayValue(value)}</span>
+      </Cluster>
+    );
+  } else if (numeric || item.type === "str" || item.type === "string") {
+    control = (
+      <Input
+        aria-labelledby={titleId}
+        aria-describedby={invalid ? `${titleId}-error` : undefined}
+        type={numeric ? "number" : "text"}
+        value={value == null ? "" : text(value)}
+        min={item.min}
+        max={item.max}
+        step={item.type === "int" || item.type === "integer" ? 1 : "any"}
+        required={numeric}
+        invalid={invalid}
+        onChange={({ target }) =>
+          change(numeric && target.value !== "" ? target.valueAsNumber : target.value)
+        }
+      />
+    );
+  } else {
+    control = <span className={s.subtle}>{t("cfg.unsupported")}</span>;
+  }
+
+  return (
+    <div className={s.row} data-key={item.key} data-dirty={dirty || undefined}>
+      <div className={s.description}>
+        <Cluster gap="2">
+          <strong id={titleId}>{label}</strong>
+          {locked && item.source !== "internal" && <Badge>{t("cfg.locked")}</Badge>}
+          {!locked && meta.risk !== "p2" && (
+            <Badge tone={RISK_TONE[meta.risk]}>{t(RISK_LABEL[meta.risk])}</Badge>
+          )}
+        </Cluster>
+        {help && <p>{help}</p>}
+        <div className={s.metadata}>
+          <code>{item.key}</code>
+          <span>{t(sourceLabels[item.source] ?? "cfg.unknownSource")}</span>
+          <span className={item.mode === "restart" ? s.restart : undefined}>
+            {t(modeLabels[item.mode] ?? "cfg.unknownMode")}
+          </span>
+        </div>
+        {dependencyOff && (
+          <p className={s.dependency}>{t("cfg.requires", { name: dependency.label })}</p>
+        )}
+      </div>
+      <div className={s.control}>
+        {!concealed && (locked || pending || elsewhere) && (
+          <span>{t("cfg.active", { value: displayValue(item.value) })}</span>
+        )}
+        {!concealed && pending && (
+          <span className={s.subtle}>{t("cfg.stored", { value: displayValue(item.stored) })}</span>
+        )}
+        {control}
+        {human && <span className={s.subtle}>{human}</span>}
+        {invalid && (
+          <span id={`${titleId}-error`} className={s.invalid}>
+            {t("cfg.invalidNumber", { min: item.min ?? "−∞", max: item.max ?? "∞" })}
+          </span>
+        )}
+        {dirty && (
+          <Cluster gap="1">
+            {!pending && (
+              <span className={s.subtle}>{t("cfg.before", { value: displayValue(original) })}</span>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => change(original)}
+              aria-label={t("cfg.undoItem", { name: label })}
+            >
+              {t("cfg.undo")}
+            </Button>
+          </Cluster>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SettingSection({
+  section,
+  expanded,
+  children,
+}: {
+  section: Section;
+  expanded: boolean;
+  children: ReactNode;
+}) {
+  const [open, setOpen] = useState(expanded);
+  const id = useId();
+  return (
+    <section className={s.section}>
+      <h2>
+        <button
+          type="button"
+          className={s.disclosure}
+          aria-expanded={open}
+          aria-controls={id}
+          onClick={() => setOpen(!open)}
+        >
+          <Icon name="chevron" size="sm" />
+          {section.title} <span>{section.entries.length}</span>
+        </button>
+      </h2>
+      <div id={id} hidden={!open}>
+        {open && children}
+      </div>
+    </section>
+  );
+}
+
 function ConfirmDanger({
   entries,
   values,
@@ -340,41 +439,48 @@ function ConfirmDanger({
   onClose: () => void;
   onConfirm: () => void;
 }) {
+  const t = useT();
   const [phrase, setPhrase] = useState("");
-  const ready = phrase === CONFIRM_PHRASE;
+  const hot = entries.filter(({ item }) => item.mode === "hot").length;
   return (
     <Drawer
-      title="确认修改高风险配置"
+      title={t("cfg.confirmTitle")}
       closeLabel={t("common.closeDrawer")}
       onClose={onClose}
       footer={
-        <Button variant="danger" disabled={!ready} onClick={onConfirm}>
-          确认修改
-        </Button>
+        <>
+          <Button onClick={onClose}>{t("common.cancel")}</Button>
+          <Button variant="danger" disabled={phrase !== CONFIRM_PHRASE} onClick={onConfirm}>
+            {t("cfg.confirm")}
+          </Button>
+        </>
       }
     >
       <div className={s.danger}>
-        <div className={s.pendingHead}>
-          <Icon name="alert" size="sm" />
-          <strong>以下 {entries.length} 项会立刻改变线上行为</strong>
-        </div>
-        <p className={s.note}>保存后即时生效，不会二次确认，也没有撤销。请逐条核对新旧值。</p>
+        <strong>
+          {hot === entries.length
+            ? t("cfg.confirmLive", { n: hot })
+            : t("cfg.confirmBatch", { n: entries.length })}
+        </strong>
+        <p>{t("cfg.confirmHint")}</p>
       </div>
-      <ul className={s.list}>
-        {entries.map(({ item }) => (
-          <li key={item.key} className={s.listItem}>
-            <div className={s.describe}>
-              <strong className={s.name}>{item.label}</strong>
-              <code className={s.key}>{item.key}</code>
-              <span className={s.note}>
-                {displayValue(item.stored ?? item.value)} → {displayValue(values[item.key])}
-              </span>
-              {metaFor(item.key).help && <small className={s.help}>{metaFor(item.key).help}</small>}
-            </div>
+      <ul className={s.changes}>
+        {entries.map(({ item, meta, label, help }) => (
+          <li key={item.key}>
+            <Cluster>
+              <strong>{label}</strong>
+              <Badge tone={RISK_TONE[meta.risk]}>{t(RISK_LABEL[meta.risk])}</Badge>
+              <span className={s.subtle}>{t(modeLabels[item.mode] ?? "cfg.unknownMode")}</span>
+            </Cluster>
+            <code>{item.key}</code>
+            <strong>
+              {displayValue(item.stored ?? item.value)} → {displayValue(values[item.key])}
+            </strong>
+            {help && <p>{help}</p>}
           </li>
         ))}
       </ul>
-      <Field label={`输入“${CONFIRM_PHRASE}”以继续`}>
+      <Field label={t("cfg.phrase", { phrase: CONFIRM_PHRASE })}>
         <Input
           value={phrase}
           onChange={(e) => setPhrase(e.target.value)}
@@ -385,315 +491,348 @@ function ConfirmDanger({
     </Drawer>
   );
 }
-function SettingsForm({
-  data,
-  reload,
+
+const noSettings: Setting[] = [];
+
+function SettingsPage({
+  account,
+  selectAccount,
 }: {
-  data: ReturnType<typeof normalize>;
-  reload: () => void;
+  account: boolean;
+  selectAccount: (active: boolean) => void;
 }) {
+  const resource = useResource("/settings", normalize);
+  const data = resource.data;
+  const items = data?.items ?? noSettings;
+  const t = useT();
+  const lang = useLang();
   const [values, setValues] = useState<RecordValue>({});
   const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
+  const [conflict, setConflict] = useState(false);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [query, setQuery] = useState("");
+  const [review, setReview] = useState(false);
   const [tab, setTab] = useState<GroupKey | null>(null);
-  /**
-   * P3-1: the account tab is *derived* from the address instead of being read once from
-   * `window.location` on mount. The bootstrap banner links to `?tab=account`;
-   * the sidebar's 系统 link goes back to `/dashboard/system`, and the page used to stay
-   * on 管理账户 while the address said otherwise, because nothing re-read the query.
-   */
-  const location = useLocation();
-  const navigate = useNavigate();
-  const params = new URLSearchParams(location.search);
-  const account = params.get("tab") === "account";
-  const buckets = useMemo(() => bucket(data.items), [data.items]);
-  // The admin account is a sibling of the settings domains, not a domain of its own: it
-  // has no schema row to save, so it replaces the whole settings Panel below.
-  const current = account ? undefined : (buckets.find((b) => b.group === tab) ?? buckets[0]);
-  const count = Object.keys(values).length;
-  const update = (item: Setting, value: unknown) => {
-    setSaved(false);
-    setValues((old) => {
-      const next = { ...old };
-      if (value === (item.stored ?? item.value)) delete next[item.key];
-      else next[item.key] = value;
-      return next;
+  const panel = useRef<HTMLDivElement>(null);
+  const panelId = useId();
+  const formId = useId();
+  const { entries, buckets } = useMemo(() => indexSettings(items, lang === "en"), [items, lang]);
+  const current = buckets.find(({ group }) => group === tab) ?? buckets[0];
+  const restarting = useMemo(() => pendingRestart(items), [items]);
+  useEffect(() => publishPendingRestart(restarting), [restarting]);
+
+  const changes = Object.keys(values).flatMap((key) => entries.get(key) ?? []);
+  const count = changes.length;
+  const risky = changes.filter(({ meta }) => meta.risk === "p0").length;
+  const invalid = changes.filter(({ item }) => invalidNumber(item, values[item.key])).length;
+  const disabled = busy || resource.refreshing;
+  const search = query.trim().toLowerCase();
+  const reviewing = review && count > 0;
+  const reviewValues = reviewing ? values : null;
+  const sections = useMemo(() => {
+    if (!search && !reviewValues) return sectionsOf(current?.rows ?? []);
+    const terms = search.split(/\s+/);
+    return buckets.flatMap(({ title, rows }) => {
+      const entries = rows.filter((entry) =>
+        reviewValues
+          ? Object.hasOwn(reviewValues, entry.item.key)
+          : terms.every((term) => entry.search.includes(term)),
+      );
+      return entries.length ? [{ title, entries }] : [];
     });
+  }, [buckets, current, search, reviewValues]);
+
+  const update = ({ item }: Entry, value: unknown) => {
+    const next = { ...values };
+    if (value === (item.stored ?? item.value)) delete next[item.key];
+    else next[item.key] = value;
+    if (review && !Object.keys(next).length) setReview(false);
+    if (!conflict) setError(null);
+    setValues(next);
   };
-  const submit = useCallback(() => {
+  const refresh = () => {
+    if (count && !window.confirm(t("cfg.discard", { n: count }))) return;
+    setReview(false);
+    setValues({});
+    setError(null);
+    setConflict(false);
+    resource.reload();
+  };
+  const submit = async () => {
+    if (!data || !count || disabled || invalid || conflict) return;
     setConfirming(false);
     setBusy(true);
     setError(null);
-    void api
-      .patch("/settings", { revision: data.revision, values })
-      .then(() => {
-        setValues({});
-        setSaved(true);
-        reload();
-      })
-      .catch((err: unknown) => setError(errorMessage(err)))
-      .finally(() => setBusy(false));
-  }, [data.revision, reload, values]);
-  const risky = useMemo(
-    () =>
-      Object.keys(values).length === 0
-        ? []
-        : buckets
-            .flatMap((b) => b.entries)
-            .filter((entry) => entry.risk === "p0" && Object.hasOwn(values, entry.item.key)),
-    [buckets, values],
-  );
-  const search = query.trim();
-  // An empty search filters the selected domain; a non-empty one searches every domain,
-  // because "where is this knob" is exactly the question a user cannot answer yet.
-  const hits = search
-    ? buckets.flatMap((bucket) =>
-        bucket.entries
-          .filter((entry) => matches(entry.item, search))
-          .map((entry) => ({ ...entry, group: bucket.group })),
-      )
-    : [];
-  const filtered = current ? current.entries.filter((entry) => matches(entry.item, search)) : [];
-  const restarting = pendingRestart(data.items);
-  const total = buckets.reduce((sum, bucket) => sum + bucket.entries.length, 0);
-  /**
-   * Switching tabs is a navigation, not local state: 管理账户 lives in `?tab=account`,
-   * so the address and the visible panel can never disagree. A domain tab clears that
-   * parameter again (replace, so hopping between tabs does not stack history entries).
-   */
-  const selectTab = (next: GroupKey | "account") => {
-    setQuery("");
-    const target = new URLSearchParams(location.search);
-    if (next === "account") {
-      target.set("tab", "account");
-      void navigate({ search: `?${target.toString()}` }, { replace: true });
-      return;
+    try {
+      await api.patch("/settings", { revision: data.revision, values });
+      if (Object.hasOwn(values, "language")) chooseLanguage(serverPreference(values.language));
+      setValues({});
+      setReview(false);
+      notify({ key: "settings-saved", tone: "good", title: t("cfg.saved") });
+      resource.reload();
+    } catch (reason) {
+      const stale = statusOf(reason) === 409;
+      setConflict(stale);
+      setError(stale ? t("cfg.conflict") : errorMessage(reason));
+    } finally {
+      setBusy(false);
     }
-    setTab(next);
-    if (!target.has("tab")) return;
-    target.delete("tab");
-    const rest = target.toString();
-    void navigate({ search: rest ? `?${rest}` : "" }, { replace: true });
   };
-  /* The domain tabs are the second level of navigation: the area switcher above them
-     (?section=) addresses a section, these address a domain inside this page. The selected
-     tab paints its own background and border — no indicator block over the label, which
-     is what made P1-1's selected segment unreadable. */
-  const tabBar = (
-    <div className={s.tabs} role="tablist" aria-label="配置分组">
-      {buckets.map((bucket) => {
-        const title = GROUPS.find((g) => g.key === bucket.group)?.title ?? bucket.group;
-        const dirty = bucket.entries.filter((entry) => Object.hasOwn(values, entry.item.key));
-        return (
-          <button
-            key={bucket.group}
-            type="button"
-            role="tab"
-            aria-selected={!account && current?.group === bucket.group}
-            className={s.tab}
-            onClick={() => selectTab(bucket.group)}
-          >
-            <span>
-              {title}（{bucket.entries.length}）
-            </span>
-            {dirty.length > 0 && <span className={s.dirty}>· {dirty.length} 处改动</span>}
-          </button>
-        );
-      })}
-      <button
-        type="button"
-        role="tab"
-        aria-selected={account}
-        className={s.tab}
-        onClick={() => selectTab("account")}
-      >
-        {t("account.title")}
-      </button>
-    </div>
+  const selectTab = (next: Tab) => {
+    setReview(false);
+    setQuery("");
+    if (next !== "account") setTab(next);
+    if (account !== (next === "account")) selectAccount(next === "account");
+    if (panel.current && panel.current.getBoundingClientRect().top < 0) {
+      panel.current.scrollIntoView({ block: "start" });
+    }
+  };
+  const tabs: { key: Tab; title: string; dirty: number }[] = buckets.map(
+    ({ group, title, rows }) => ({
+      key: group,
+      title,
+      dirty: count ? rows.filter(({ item }) => Object.hasOwn(values, item.key)).length : 0,
+    }),
   );
-  // The account panel submits its own form, so it cannot live inside this one (a form
-  // never nests in HTML): the tab swaps the whole settings form for that panel.
-  if (account)
-    return (
-      <Stack gap="4">
-        {tabBar}
-        <AccountPanel />
-      </Stack>
-    );
-  return (
-    <Stack gap="4">
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!count) return;
-          if (risky.length) {
-            setConfirming(true);
-            return;
-          }
-          submit();
-        }}
-      >
-        <Stack gap="4">
-          {restarting.length > 0 && (
-            <div className={s.pending} role="status">
-              <div className={s.pendingHead}>
-                <Icon name="alert" size="sm" />
-                <strong>{restarting.length} 项已保存但尚未生效：</strong>
-              </div>
-              <code className={s.key}>{restarting.join("、")}</code>
-              <p className={s.note}>{RESTART_HINT}</p>
-              <Toolbar split gap="2">
-                <code className={s.code}>{RESTART_COMMAND}</code>
-                <CopyCommand command={RESTART_COMMAND} />
-              </Toolbar>
-            </div>
-          )}
-          {tabBar}
-          {current && (
-            <Panel
-              title={GROUPS.find((g) => g.key === current.group)?.title ?? current.group}
-              hint={GROUPS.find((g) => g.key === current.group)?.description}
-            >
-              <Toolbar split gap="2">
-                <Input
-                  className={s.search}
-                  type="search"
-                  value={query}
-                  placeholder="搜索配置：键名、名称或说明，如 并发 / 脱敏 / cooldown"
-                  aria-label="搜索配置项"
-                  onChange={(e) => setQuery(e.target.value)}
-                />
-                <span className={s.note}>
-                  {search
-                    ? `全部 ${total} 项中匹配 ${hits.length} 项`
-                    : `共 ${current.entries.length} 项`}
-                </span>
-              </Toolbar>
-              {search ? (
-                hits.length ? (
-                  hits.map((entry) => (
-                    <div key={entry.item.key}>
-                      <div className={s.sectionHead}>
-                        <strong>
-                          {GROUPS.find((group) => group.key === entry.group)?.title ?? entry.group}
-                        </strong>
-                        <span className={s.key}>{entry.item.key}</span>
-                      </div>
-                      <SettingRow
-                        entry={entry}
-                        value={
-                          Object.hasOwn(values, entry.item.key)
-                            ? values[entry.item.key]
-                            : (entry.item.stored ?? entry.item.value)
-                        }
-                        onChange={(next) => update(entry.item, next)}
-                      />
-                    </div>
-                  ))
-                ) : (
-                  <Empty title="没有匹配的配置项">换个关键词，或清空搜索。</Empty>
-                )
-              ) : (
-                sectionsOf(filtered).map((section) => (
-                  <div key={section.title || "root"}>
-                    {section.title && (
-                      <div className={s.sectionHead}>
-                        <strong>{section.title}</strong>
-                        <span>{section.entries.length}</span>
-                      </div>
-                    )}
-                    {section.entries.map((entry) => {
-                      const item = entry.item;
-                      const value = Object.hasOwn(values, item.key)
-                        ? values[item.key]
-                        : (item.stored ?? item.value);
-                      return (
-                        <SettingRow
-                          key={item.key}
-                          entry={entry}
-                          value={value}
-                          onChange={(next) => update(item, next)}
-                        />
-                      );
-                    })}
-                  </div>
-                ))
-              )}
-              {!search && !filtered.length && <Empty title="没有配置项" />}
-            </Panel>
-          )}
-          <div className={s.saveBar}>
-            <span className={s.note}>
-              {count
-                ? `${count} 项待保存${risky.length ? `（其中 ${risky.length} 项高风险，保存前需确认）` : ""}`
-                : saved
-                  ? "设置已保存"
-                  : "没有待保存的更改"}
-            </span>
-            <Button variant="primary" type="submit" disabled={!count || busy}>
-              {busy ? "正在保存…" : "保存更改"}
-            </Button>
-          </div>
-          <ErrorNotice message={error} />
-        </Stack>
-      </form>
-      <DrawerPresence>
-        {confirming && (
-          <ConfirmDanger
-            entries={risky}
-            values={values}
-            onClose={() => setConfirming(false)}
-            onConfirm={submit}
-          />
-        )}
-      </DrawerPresence>
-      {data.session.degraded === true && (
-        <Panel title="会话存储">
-          <div className={s.cardHead}>
-            <Badge tone="bad">撤销未生效</Badge>
-          </div>
-          <p className={s.eventBody}>
-            会话快照无法写入或清除，退出登录可能未真正生效。请检查管理目录权限后重试退出登录。
-          </p>
-          <details>
-            <summary className={s.link}>查看存储详情</summary>
-            <Fields data={data.session} />
-          </details>
-        </Panel>
-      )}
-    </Stack>
-  );
-}
-export function Settings() {
-  const resource = useResource("/settings", normalize);
-  const restarting = resource.data ? pendingRestart(resource.data.items) : [];
-  // Publish the derived set so the sidebar can show "a restart is pending" without
-  // fetching the schema itself. Stable join keeps the effect from firing per render.
-  const signature = restarting.join(",");
-  useEffect(() => {
-    publishPendingRestart(signature ? signature.split(",") : []);
-  }, [signature]);
+  tabs.push({ key: "account", title: t("account.title"), dirty: 0 });
+  const active = account || !current ? "account" : current.group;
+  const filtering = Boolean(search || reviewing);
+
   return (
     <Page
-      title="系统设置"
-      description="按领域分组的网关配置。高风险项保存前会要求确认。"
+      className={s.page}
+      title={t("nav.settings")}
       actions={
-        <Button onClick={resource.reload} icon={<Icon name="refresh" spin={resource.refreshing} />}>
-          重新读取
-        </Button>
+        !account && (
+          <Button
+            disabled={disabled}
+            onClick={refresh}
+            icon={<Icon name="refresh" spin={resource.refreshing} />}
+          >
+            {t("cfg.reload")}
+          </Button>
+        )
       }
     >
-      {resource.loading && !resource.data && (
-        <Skeleton variant="line" label={t("common.loading")} />
+      {!account && resource.loading && !data && (
+        <Skeleton variant="card" label={t("common.loading")} />
       )}
       <ErrorNotice
         message={resource.error}
-        retry={{ label: t("common.retry"), onClick: resource.reload }}
+        retry={{ label: t("common.retry"), onClick: refresh }}
       />
-      {resource.data && <SettingsForm data={resource.data} reload={resource.reload} />}
+      {data?.session.degraded === true && (
+        <div className={s.danger} role="alert">
+          <Cluster>
+            <strong>{t("cfg.sessions")}</strong>
+            <Badge tone="bad">{t("cfg.revokeFailed")}</Badge>
+          </Cluster>
+          <p>{t("cfg.sessionHint")}</p>
+          <details>
+            <summary className={s.link}>{t("cfg.storageDetails")}</summary>
+            <Fields data={data.session} />
+          </details>
+        </div>
+      )}
+      {!account && restarting.length > 0 && <RestartNotice keys={restarting} />}
+      {(data || account) && (
+        <div className={s.workspace}>
+          <div
+            className={s.tabs}
+            role="tablist"
+            aria-label={t("cfg.groups")}
+            aria-orientation="vertical"
+          >
+            {tabs.map(({ key, title, dirty }, index) => (
+              <button
+                key={key}
+                id={`${panelId}-${key}`}
+                type="button"
+                role="tab"
+                aria-selected={key === active}
+                aria-controls={panelId}
+                tabIndex={key === active ? 0 : -1}
+                className={s.tab}
+                onClick={() => selectTab(key)}
+                onKeyDown={(event) => {
+                  const positions: Record<string, number> = {
+                    ArrowRight: (index + 1) % tabs.length,
+                    ArrowDown: (index + 1) % tabs.length,
+                    ArrowLeft: (index + tabs.length - 1) % tabs.length,
+                    ArrowUp: (index + tabs.length - 1) % tabs.length,
+                    Home: 0,
+                    End: tabs.length - 1,
+                  };
+                  const position = positions[event.key];
+                  if (position === undefined) return;
+                  event.preventDefault();
+                  const next = tabs[position]!;
+                  // Manual activation: moving focus must not discard a password draft.
+                  document.getElementById(`${panelId}-${next.key}`)?.focus();
+                }}
+              >
+                {title}
+                {dirty > 0 && <span aria-label={t("cfg.dirty", { n: dirty })}>{dirty}</span>}
+              </button>
+            ))}
+          </div>
+          <div
+            ref={panel}
+            id={panelId}
+            className={s.panel}
+            role="tabpanel"
+            aria-labelledby={`${panelId}-${active}`}
+          >
+            {account ? (
+              <AccountPanel />
+            ) : current ? (
+              <Stack gap="3">
+                <Toolbar split>
+                  <SearchInput
+                    className={s.search}
+                    aria-label={t("cfg.search")}
+                    value={query}
+                    placeholder={t("cfg.searchHint")}
+                    onChange={(value) => {
+                      setReview(false);
+                      setQuery(value);
+                    }}
+                  />
+                  <span className={s.subtle} aria-live="polite">
+                    {reviewing
+                      ? t("cfg.reviewTitle")
+                      : search
+                        ? t("cfg.matches", {
+                            n: sections.reduce((n, section) => n + section.entries.length, 0),
+                            total: entries.size,
+                          })
+                        : t("cfg.total", { n: current.rows.length })}
+                  </span>
+                </Toolbar>
+                <form
+                  id={formId}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!count || disabled || invalid || conflict) return;
+                    if (risky) setConfirming(true);
+                    else void submit();
+                  }}
+                >
+                  <fieldset disabled={disabled} className={s.fields}>
+                    {sections.map((section, index) => (
+                      <SettingSection
+                        key={`${filtering ? "results" : current.group}-${section.title}`}
+                        section={section}
+                        expanded={filtering || index === 0 || sections.length <= 2}
+                      >
+                        {section.entries.map((entry) => (
+                          <SettingRow
+                            key={entry.item.key}
+                            entry={entry}
+                            values={values}
+                            dependency={
+                              entry.meta.requires ? entries.get(entry.meta.requires) : undefined
+                            }
+                            update={update}
+                          />
+                        ))}
+                      </SettingSection>
+                    ))}
+                  </fieldset>
+                </form>
+                {!sections.length && (
+                  <Empty title={t("cfg.noMatches")} tone="filtered">
+                    {t("cfg.searchAgain")}
+                  </Empty>
+                )}
+                <div className={s.saveBar}>
+                  <ErrorNotice
+                    message={error}
+                    retry={conflict ? { label: t("cfg.reload"), onClick: refresh } : undefined}
+                  />
+                  <Toolbar split>
+                    <div className={s.summary} aria-live="polite">
+                      <span>{count ? t("cfg.dirty", { n: count }) : t("cfg.clean")}</span>
+                      {invalid > 0 ? (
+                        <span className={s.invalid}>{t("cfg.errors", { n: invalid })}</span>
+                      ) : (
+                        risky > 0 && <span>{t("cfg.risky", { n: risky })}</span>
+                      )}
+                    </div>
+                    <Cluster>
+                      {count > 0 && (
+                        <Button
+                          disabled={disabled}
+                          aria-pressed={reviewing}
+                          onClick={() => {
+                            setQuery("");
+                            setReview(!reviewing);
+                            panel.current?.scrollIntoView?.({ block: "start" });
+                          }}
+                        >
+                          {t(reviewing ? "cfg.back" : "cfg.review")}
+                        </Button>
+                      )}
+                      <Button
+                        variant="primary"
+                        type="submit"
+                        form={formId}
+                        disabled={!count || disabled || Boolean(invalid) || conflict}
+                        aria-busy={busy}
+                      >
+                        {busy ? t("account.saving") : t("keys.saveChanges")}
+                      </Button>
+                    </Cluster>
+                  </Toolbar>
+                </div>
+              </Stack>
+            ) : (
+              <Empty title={t("cfg.empty")} />
+            )}
+          </div>
+        </div>
+      )}
+      <DrawerPresence>
+        {confirming && (
+          <ConfirmDanger
+            entries={changes}
+            values={values}
+            onClose={() => setConfirming(false)}
+            onConfirm={() => void submit()}
+          />
+        )}
+      </DrawerPresence>
     </Page>
   );
+}
+
+function RoutedSettings() {
+  const { search, hash } = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(search);
+  return (
+    <SettingsPage
+      account={params.get("tab") === "account"}
+      selectAccount={(active) => {
+        if (active) params.set("tab", "account");
+        else params.delete("tab");
+        void navigate({ search: params.toString(), hash }, { replace: true });
+      }}
+    />
+  );
+}
+
+function StandaloneSettings() {
+  const params = useUrlParams();
+  return (
+    <SettingsPage
+      account={params.get("tab") === "account"}
+      selectAccount={(active) => writeUrlParams({ tab: active ? "account" : null })}
+    />
+  );
+}
+
+export function Settings() {
+  return useInRouterContext() ? <RoutedSettings /> : <StandaloneSettings />;
 }

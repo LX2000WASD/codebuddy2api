@@ -99,9 +99,9 @@ describe("account login", () => {
     });
   });
 
-  it("keeps the username, clears and focuses the password, and shakes after a 401", async () => {
+  it("keeps the username and clears and focuses the password after a 401", async () => {
     api.defaults.adapter = (config) => Promise.reject(failure(config, 401, "ignored"));
-    const { container } = renderLogin();
+    renderLogin();
     fireEvent.change(screen.getByLabelText("用户名", { exact: true }), {
       target: { value: "operator" },
     });
@@ -115,7 +115,6 @@ describe("account login", () => {
     expect(password).toHaveProperty("value", "");
     expect(password.getAttribute("aria-invalid")).toBe("true");
     await waitFor(() => expect(document.activeElement).toBe(password));
-    expect(container.querySelector("form")!.parentElement!.className).toMatch(/loginShake/);
   });
 
   it("shows the server's rate-limit message", async () => {
