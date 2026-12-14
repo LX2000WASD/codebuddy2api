@@ -19,7 +19,7 @@ from tests.admin_session import credentials, login as session_login
 from tests import test_region_routing as fixtures
 
 
-class CredentialActionTests(fixtures.RegionRoutingFixture):
+class CredentialActionFixture(fixtures.RegionRoutingFixture):
     def setUp(self):
         super().setUp()
         self.control = ControlStore(self.root / "control.sqlite3")
@@ -47,6 +47,8 @@ class CredentialActionTests(fixtures.RegionRoutingFixture):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["results"][0]
 
+
+class CredentialActionTests(CredentialActionFixture):
     def test_single_checkin_is_idempotent_and_does_not_sync(self):
         with patch.object(converter.credits_mod, "daily_checkin", return_value={"ok": True}) as checkin, \
              patch.object(converter, "_sync_credits") as sync:
