@@ -2,15 +2,15 @@
 
 [Home](../README.md) · [简体中文](deployment.zh-CN.md)
 
-Prefer the [WebUI](webui.md) for everyday account, model and log management. Run the commands below from the repository root.
+Use this fork's **`local/main`** branch, not `main`. Follow the [quick start](../README.md#quick-start) for a new checkout or [upgrade an existing install](#upgrades-and-recreates). Run commands from the repository root. The [WebUI](webui.md) is at `http://127.0.0.1:8787/dashboard` by default.
 
 ## Configuration and data
 
-On first setup, run `cp .env.example .env` and set `CODEBUDDY2API_KEY` to your own random key. It is the external admin inference key and the initial WebUI password until changed. Keep an existing `.env` and add only the settings you need.
+For a new Compose deployment, copy [`.env.example`](../.env.example) to `.env` and set `CODEBUDDY2API_KEY` to a long random secret before starting. This is the external admin inference key and the initial `admin` password. Change the password after signing in; the key remains valid for inference. **Never overwrite an existing `.env` during upgrades.**
 
 | Setting | Purpose |
 |---------|---------|
-| `CODEBUDDY2API_IMAGE` | Compose image; defaults to the published `latest` tag |
+| `CODEBUDDY2API_IMAGE` | Compose image; defaults to `ghcr.io/lx2000wasd/codebuddy2api:local` |
 | `CODEBUDDY2API_BIND` / `CODEBUDDY2API_PORT` | Native listener and Compose host mapping; default `127.0.0.1:8787` |
 | `CODEBUDDY2API_AUTH_PATH` | Compose host data directory; defaults to `./auth`, mounted at `/data/auth` |
 | `TZ` | Container time zone; daily guards follow it, and an unset value keeps UTC |
@@ -19,39 +19,54 @@ On first setup, run `cp .env.example .env` and set `CODEBUDDY2API_KEY` to your o
 | `CODEBUDDY2API_TRUSTED_PROXIES` | Trusted proxy IPs/CIDRs (comma separated); when the direct peer matches, the audit log records the client from `X-Forwarded-For`/`X-Real-IP` instead of the proxy address |
 | `CODEBUDDY_AUTH_DIR` | Local Python data directory; defaults to the repository's `auth/`. Compose sets it to `/data/auth` inside the container |
 | `CODEBUDDY_IMPORT_DIR` | Optional import directory; defaults to `imports/` under the data directory. Use container paths with Compose |
-`.env.example` lists every active runtime variable with its default. Compose loads the whole file, so a key you comment out stays editable in the WebUI (tool metadata, Responses projection, origin allowlist, failover and similar). Zero disables aggregate/concurrency limits, per-item Responses trimming or extra retries, not the required positive inbound limit.
 
-Compose loads `.env` into the container; shell variables still win for the image, host mapping and data path. The default host mapping is loopback. Set a random key, HTTPS and access restrictions before allowing remote connections. Container binding remains `0.0.0.0:8787`; change host exposure using `BIND/PORT`, not container listener arguments.
+Compose passes the env file's values into the container. Omit runtime settings you want to edit in the WebUI; see [configuration migration](#configuration-migration) for existing overrides. Shell variables take precedence for Compose interpolation (image, host port, bind address and data path). `CODEBUDDY2API_ENV_FILE` selects the container's env file; use Compose's `--env-file` for interpolation from a different file.
 
-Mount the entire data directory on writable local storage, not just one SQLite file, and do not share it between instances. Stop the gateway and back up the whole directory before upgrading; see [data and backups](webui.md#data-and-backups).
+The container listens on `0.0.0.0:8787`; change the host mapping, not the container command. Keep it on loopback until [HTTPS and access controls](#reverse-proxy-and-https) are ready. Mount the whole data directory on writable local storage. Never share it between instances.
 
 ## Docker Compose
 
 ### Use published images
 
-Compose loads every key in `.env` into the container, so optional settings reach the gateway without repeating variable names; a missing `.env` still starts with the gateway defaults and the settings saved in SQLite. Set `CODEBUDDY2API_IMAGE` in `.env`, choosing an existing release: `ghcr.io/maiphucgiang/codebuddy2api:<version>` for the upstream gateway, or `ghcr.io/lx2000wasd/codebuddy2api:local` / `:local-<sha>` for this fork. Then run:
+Use Docker Compose 2.24+ for the optional `env_file` in [docker-compose.yml](../docker-compose.yml). Choose an image before starting:
+
+- **Follow the fork:** leave `CODEBUDDY2API_IMAGE` unset. `:local` tracks the latest published [fork build](../.github/workflows/build-local-image.yml), not necessarily the branch tip.
+- **Pin a build:** set `CODEBUDDY2API_IMAGE=ghcr.io/lx2000wasd/codebuddy2api:local-<sha>` in `.env`. Replace `<sha>` with the full 40-character commit from a published [GHCR tag](https://github.com/LX2000WASD/codebuddy2api/pkgs/container/codebuddy2api). For an immutable reference use the image digest (`@sha256:…`) instead of a tag.
+- **Upstream images** (`ghcr.io/maiphucgiang/codebuddy2api`) do not include the local port layer. An old image override in your shell or `.env` still wins over this fork's default.
+
+Check the resolved image with `docker compose config --images`. If it is correct, run:
 
 ```bash
 docker compose pull
 docker compose up -d --no-build
 ```
 
-Images support `linux/amd64` and `linux/arm64`. Upstream version tags pin releases, `latest` follows stable releases and `edge` follows main; the fork's `:local` follows its newest build and `:local-<sha>` pins one build (a complete build from this repository's `Dockerfile`, see [building the local image](../README.md#building-the-local-image)). Features depend on the selected version — upstream tags contain no local layer, and older images may not include the current source's WebUI.
+If the published image does not support your platform, build from source.
 
 ### Build current source
 
+Set `CODEBUDDY2API_IMAGE=codebuddy2api:dev` in `.env` to keep the local build separate from published tags. The [Dockerfile](../Dockerfile) builds the WebUI and installs Python dependencies; it needs network access but neither Node.js nor Python on the host.
+
 ```bash
 docker compose build
-docker compose up -d
+docker compose up -d --no-build --pull never
 ```
-
-The build includes the WebUI; Node.js and Python are not required on the host. Open `http://127.0.0.1:8787/dashboard` to add accounts. With no external key, get the initial `admin` password from `docker compose logs codebuddy2api`, then change it in **Settings → Admin account** and create inference keys in **Keys**.
 
 ### Upgrades and recreates
 
-The WebUI **Updates** page can also update or roll back a running container in one click; see [Updates](webui.md#updates). Those changes live in the container's writable layer, so recreating the container returns to the image version. To follow new images instead, run `docker compose pull -q && docker compose up -d --no-build` from a host crontab.
+1. Record the current image digest or source commit. Stop the old instance (`docker compose stop` for Compose). Securely back up `.env` and the **entire host data directory**, including credentials, media and SQLite WAL/SHM files. A [WebUI configuration backup](webui.md#data-and-backups) covers only the control database.
+2. If updating source or Compose files, use a clean checkout with `origin` pointing to `LX2000WASD/codebuddy2api`. This also switches an older `main` checkout to the fork branch:
 
-After editing `.env`, repeat the appropriate `docker compose up -d` command to recreate containers whose configuration changed. Rebuild after updating local source; select and pull the new version when using published images. `docker compose restart` alone does not apply changed environment values. Preserve the data directory to retain login state.
+   ```bash
+   git fetch origin && git switch local/main && git merge --ff-only origin/local/main
+   ```
+
+3. Keep the same data path. For a [published image](#use-published-images), change the pin if needed, then pull and recreate. For a [source build](#build-current-source), rebuild and recreate instead. For [local Python](#local-python-setup), sync dependencies, rebuild the WebUI and restart.
+4. [Verify the service](#verification) and check account and model availability. Before downgrading, read [upgrade and state migration](#upgrade-and-state-migration).
+
+`git` does not update a running image. After editing `.env`, run the matching `docker compose up` command again; `docker compose restart` does not apply changed environment values.
+
+The [WebUI Updates page](webui.md#updates) lists GitHub Releases for this fork, not branch commits or GHCR tags. It can install only a release with a compatible archive and checksums. In-place updates do not advance Git HEAD and are lost when a container is recreated. Use the deployment method above to track `local/main`.
 
 ## Reverse proxy and HTTPS
 
@@ -60,6 +75,7 @@ The default loopback mapping is the only safe exposure without extra work. When 
 - Terminate TLS at the proxy and forward the original Host and scheme (`proxy_set_header Host $host` and `X-Forwarded-Proto $scheme` in nginx).
 - The WebUI compares the browser's `Origin` with the address the gateway actually sees. If the proxy rewrites the forwarded Host/scheme — for example HTTPS on the domain while the container sees HTTP — sign-in fails the Origin check. Trust your public address in **Settings → Extra trusted management origins（管理页额外信任来源）** or with `CODEBUDDY2API_ADMIN_ORIGINS` / `--admin-allowed-origins` instead of disabling CSRF protection; see [Management Origin checks](advanced.md#management-origin--csrf-switch).
 - Configure an external key or create a database key before non-loopback exposure. Anonymous mode also exposes account-pool billing; never use it for public deployments.
+
 ## Local Python setup
 
 Requires Python 3.12+ and uv. Build the interface only when the distribution does not include it, using Node.js 24 and the vp CLI pinned by `vite-plus` in `web/package.json`.
@@ -89,7 +105,6 @@ python3 converter.py --host 127.0.0.1 --port 8787
 
 Both startup paths read `.env` in the current working directory when present, never parent directories. Precedence: explicit CLI > process environment > `.env` > saved SQLite values > defaults. Database keys are never promoted to the external key; blank external values are treated as unset. Listener changes require restart; `CODEBUDDY2API_IMAGE/AUTH_PATH` only affect Compose.
 
-### Configuration migration
 ### Admin password recovery
 
 Use the interactive recovery command with the same data directory as the gateway:
@@ -101,6 +116,7 @@ uv run --locked --no-build converter.py admin reset-password --username admin
 
 It prompts twice on a TTY and accepts no password argument. It also works while the service is running; the next management request uses the new account epoch and revokes every existing session. In Docker, run `docker compose exec codebuddy2api python3 converter.py admin reset-password`.
 
+### Configuration migration
 
 `.env` values stay authoritative, so any runtime key listed there occupies its WebUI field. To move them into the configuration store, stop the service and run the offline command; it never edits `.env` itself:
 
@@ -110,9 +126,9 @@ python3 converter.py config migrate --env-file /srv/app/.env --data-dir /srv/app
 python3 converter.py config status --db /srv/app/auth/control.sqlite3   # read-only
 ```
 
-Both commands resolve the env file first, then the data directory it declares (`CODEBUDDY_AUTH_DIR`), so `--data-dir`/`--db` only override the resolved target. Before writing, `migrate` verifies the target really is this project's control store (SQLite header, `user_version=3`, `control`/`runtime_state`/`gateway_secrets`/`api_keys`, readable payload, `quick_check`) and refuses while a running instance holds the lease or the write lock; `--force` bypasses the lease warning only. Deployment keys (key, listener, data paths) are never migrated. Inside a container there is no `.env` file, so use the process environment:
+Both commands resolve the env file first, then the data directory it declares (`CODEBUDDY_AUTH_DIR`); `--data-dir`/`--db` override the target. `migrate` verifies the control store and refuses an active lease or write lock; `--force` bypasses only the lease warning. Deployment keys (key, listener, data paths) are never migrated. A v2 control database must first be upgraded to v3 by starting the new service once, then stopping it.
 
-A v2 control database must be opened once by the new service to complete its v3 upgrade before `config migrate` can read it.
+Compose passes the settings as environment variables rather than mounting `.env`:
 
 ```bash
 docker compose stop
@@ -126,23 +142,25 @@ A successful run writes the values and disables the Dashboard notice in one revi
 
 ### Upgrade and state migration
 
-Release-archive installs and git checkouts can update or roll back in one click on the WebUI **Updates** page: it verifies the archive, backs up the control database, swaps the program files in place and restarts with the original arguments; see [Updates](webui.md#updates). For a manual upgrade, stop the gateway and back up the entire data directory first. Startup imports legacy JSON sessions, cooldowns, credit/trial history, catalogs and usage into `control.sqlite3` once. Old files remain as backups and are no longer read or updated. Invalid critical state or a failed migration stops startup; repair it or restore a backup rather than deleting ledgers to bypass validation.
+After following the [upgrade steps](#upgrades-and-recreates), startup imports legacy JSON sessions, cooldowns, credit/trial history, catalogs and usage into `control.sqlite3` once. Old files remain as backups and are no longer read or updated. Invalid critical state or a failed migration stops startup; repair it or restore a backup rather than deleting ledgers to bypass validation.
 
 SQLite state read/validation failures stop startup without deleting sessions or replacing state with empty defaults. Repair the control database before retrying; only rebuildable cache write failures may retain the current in-memory data with a warning.
 
 All runtime logs use `logs.sqlite3`; legacy `--log` / `CODEBUDDY2API_LOG` settings warn and no longer write text files. Initial passwords go only to the terminal/startup output, and audit stores key IDs rather than key secrets. Restrict access to the data directory; use a private user directory on Windows.
 
-Startup upgrades control schema v2 to v3 and migrates the legacy default key. Older versions cannot read the v3 control database; downgrade requires restoring a pre-upgrade backup while stopped, not merely old code reading stale JSON. Never overwrite new claims, dispatches or session revocations with an outdated backup.
+Startup upgrades control schema v2 to v3 and migrates the legacy default key. For a [downgrade](advanced.md#downgrades-and-rollback), select the previous build and check database compatibility before starting it. If the older version cannot read the current schema, restore a matching pre-upgrade backup while stopped. Never overwrite new claims, dispatches or session revocations with stale data.
+
 ## Dependency locks
 
 `pyproject.toml` owns direct dependencies; `uv.lock` pins all resolved versions. The hash-locked `requirements.txt` is the generated pip input for Docker and CI:
 
 ```bash
 uv lock
-python3 scripts/export_requirements.py
+uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.txt
+python scripts/check_version.py
 ```
 
-Use `uv add`/`uv remove` for intentional dependency changes, then export and review the lock. Normal startup uses `--locked` and never upgrades packages. Metadata stays at the current `VERSION`; releases must update both version fields. Pip/Docker still require matching hashes and binary wheels; do not disable these checks.
+Run these commands only when maintaining dependencies or release metadata, not on normal startup. Review both generated files. Keep `pyproject.toml` in sync with [VERSION](../VERSION) and check the metadata with `scripts/check_version.py`; release tags must be `v<VERSION>`. Retain hash checks and the binary-wheel requirement for pip and Docker.
 
 Docker's build frontend, Node and Python images are pinned by multi-platform digest. When refreshing them, retain `linux/amd64` and `linux/arm64` support and verify the build. Locks prevent drift, not future vulnerabilities; security updates still require reviewed refreshes.
 
@@ -179,4 +197,6 @@ This command explicitly uses the default port and directory, not Compose-specifi
 
 ## Verification
 
-`curl http://127.0.0.1:8787/health` should return `{"status":"ok"}`. It checks liveness only, not account or model availability; inspect those in the WebUI. See [client configuration](clients.md) for API access and the [advanced reference](advanced.md) for errors and retry boundaries.
+- `curl http://127.0.0.1:8787/health` should return `{"status":"ok"}`. It checks only that the process is responding.
+- `curl -i http://127.0.0.1:8787/healthz` checks the account pool without authentication. Expect `X-Service: codebuddy2api` by default and HTTP 200 if at least one account is ready. HTTP 503 is normal before the first account is added.
+- Check `GET /v1/models` with a [client key](clients.md#common-settings) for actual model availability. See [troubleshooting](advanced.md#troubleshooting-and-retries) for errors and retry boundaries.

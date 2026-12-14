@@ -2,15 +2,15 @@
 
 [首页](../README.zh-CN.md) · [English](deployment.md)
 
-日常账号、模型与日志管理优先使用 [WebUI](webui.zh-CN.md)。以下命令均在仓库根目录执行。
+请使用本仓库的 **`local/main`** 分支，不是 `main`。首次获取代码见[快速开始](../README.zh-CN.md#快速开始)，已有部署见[升级与重建](#升级与重建)。以下命令均在仓库根目录执行。[WebUI](webui.zh-CN.md) 默认地址为 `http://127.0.0.1:8787/dashboard`。
 
 ## 配置与数据
 
-首次部署运行 `cp .env.example .env`，并将 `CODEBUDDY2API_KEY` 设置为自己的随机密钥。它是外部管理推理密钥，也是修改密码前的初始 WebUI 密码。已有 `.env` 请保留，只按需追加配置。
+首次使用 Compose 时，复制 [`.env.example`](../.env.example) 为 `.env`，启动前将 `CODEBUDDY2API_KEY` 设为足够长的随机密钥。它是外部管理推理密钥，也是 `admin` 的初始密码。首次登录后请修改密码，密钥仍可用于推理。**升级时不要覆盖已有 `.env`。**
 
 | 配置 | 作用 |
 |------|------|
-| `CODEBUDDY2API_IMAGE` | Compose 镜像；默认使用已发布的 `latest` 标签 |
+| `CODEBUDDY2API_IMAGE` | Compose 镜像；默认为 `ghcr.io/lx2000wasd/codebuddy2api:local` |
 | `CODEBUDDY2API_BIND` / `CODEBUDDY2API_PORT` | 本地监听与 Compose 宿主机映射；默认 `127.0.0.1:8787` |
 | `CODEBUDDY2API_AUTH_PATH` | Compose 宿主机数据目录；默认 `./auth`，挂载到容器 `/data/auth` |
 | `TZ` | 容器时区；每日任务按它跨天，未设置时保持 UTC |
@@ -20,39 +20,53 @@
 | `CODEBUDDY_AUTH_DIR` | 本地 Python 数据目录；默认仓库内 `auth/`。Compose 在容器内固定为 `/data/auth` |
 | `CODEBUDDY_IMPORT_DIR` | 可选导入目录；默认数据目录下的 `imports/`。Compose 中请使用容器路径 |
 
-`.env.example` 列出了全部生效的运行时变量及其默认值。Compose 会整体加载该文件，注释掉的键仍可在 WebUI 配置（工具元数据、Responses 投影、来源白名单、故障转移等）。取零表示关闭聚合/并发限制、Responses 单项裁剪或额外重试，而入站上限必须为正值。
+Compose 会把环境文件中的值传入容器。希望在 WebUI 编辑的运行参数请注释掉整行；已有覆盖项见[配置迁移](#配置迁移)。Compose 解析镜像、宿主机端口、绑定地址和数据路径时，shell 变量优先。`CODEBUDDY2API_ENV_FILE` 指定传入容器的环境文件；如需从其他文件读取 Compose 变量，请用 Compose 的 `--env-file`。
 
-Compose 会把 `.env` 加载进容器；镜像、宿主机映射与数据路径仍以 shell 变量优先。默认宿主机映射仅回环。开放远程访问前请设置随机密钥、HTTPS 与访问限制。容器内监听保持 `0.0.0.0:8787`；调整对外暴露用 `BIND/PORT`，不要改容器监听参数。
-
-数据目录需整体挂载在可写本地存储，不要只挂载单个 SQLite 文件，也不要在多个实例间共享。升级前停止网关并备份整个目录，见[数据与备份](webui.zh-CN.md#数据与备份)。
+容器内监听 `0.0.0.0:8787`，只改宿主机映射，不改容器启动命令。配置好 [HTTPS 与访问限制](#反向代理与-https) 前保持回环绑定。数据目录需整体挂载在可写本地存储，不要在多个实例间共享。
 
 ## Docker Compose
 
 ### 使用已发布镜像
 
-Compose 会把 `.env` 中的每个键加载进容器，可选配置无需在 Compose 里重复变量名；缺少 `.env` 时仍以网关默认值和 SQLite 中保存的设置为准。在 `.env` 中选择一个已发布的 `CODEBUDDY2API_IMAGE`：上游网关用 `ghcr.io/maiphucgiang/codebuddy2api:<版本>`，本仓库分支用 `ghcr.io/lx2000wasd/codebuddy2api:local` / `:local-<sha>`。然后运行：
+[docker-compose.yml](../docker-compose.yml) 使用可选的 `env_file`，需要 Docker Compose 2.24+。启动前选择镜像：
+
+- **跟随本分支：**不设置 `CODEBUDDY2API_IMAGE`。`:local` 跟随本分支[最近一次发布的构建](../.github/workflows/build-local-image.yml)，不一定对应分支的最新提交。
+- **固定一次构建：**在 `.env` 设置 `CODEBUDDY2API_IMAGE=ghcr.io/lx2000wasd/codebuddy2api:local-<sha>`，将 `<sha>` 换成已发布的 [GHCR 标签](https://github.com/LX2000WASD/codebuddy2api/pkgs/container/codebuddy2api)中的完整 40 位提交号。需要不可变引用时，用镜像摘要（`@sha256:…`）代替标签。
+- **上游镜像**（`ghcr.io/maiphucgiang/codebuddy2api`）不含本地移植层。shell 或 `.env` 里的旧镜像设置仍会覆盖本分支的默认值。
+
+先用 `docker compose config --images` 查看实际选中的镜像，确认后运行：
 
 ```bash
 docker compose pull
 docker compose up -d --no-build
 ```
 
-镜像支持 `linux/amd64` 与 `linux/arm64`。上游版本标签固定发行版，`latest` 跟随稳定版，`edge` 跟随 main；本分支的 `:local` 跟随最新构建，`:local-<sha>` 固定某一次构建（由仓库自带的 `Dockerfile` 完整构建，见[构建本地镜像](../README.zh-CN.md#构建本地镜像)）。功能以所选版本为准——上游标签不含本地融合层，旧镜像也可能不包含当前源码的 WebUI。
+如果发布的镜像不支持你的平台，请从源码构建。
 
 ### 构建当前源码
 
+在 `.env` 设置 `CODEBUDDY2API_IMAGE=codebuddy2api:dev`，避免本地构建覆盖发布镜像的标签。[Dockerfile](../Dockerfile) 会构建 WebUI 并安装 Python 依赖，需要联网，但宿主机无需安装 Node.js 或 Python。
+
 ```bash
 docker compose build
-docker compose up -d
+docker compose up -d --no-build --pull never
 ```
-
-构建包含 WebUI；宿主机无需安装 Node.js 和 Python。启动后打开 `http://127.0.0.1:8787/dashboard` 添加账号。没有外部密钥时，从 `docker compose logs codebuddy2api` 查看初始 `admin` 密码，随后在「系统设置 → 管理账户」修改，并在「密钥管理」创建推理密钥。
 
 ### 升级与重建
 
-WebUI「版本更新」页也可在运行中的容器里一键更新或回滚，见[版本更新](webui.zh-CN.md#版本更新)。这些改动写在容器可写层，重新创建容器后回到镜像版本。若要跟随新镜像，可在宿主机 crontab 定期执行 `docker compose pull -q && docker compose up -d --no-build`。
+1. 记下当前镜像摘要或源码提交号。先停止旧实例（Compose 用 `docker compose stop`），再妥善备份 `.env` 和**宿主机上的整个数据目录**，包括凭证、媒体和 SQLite 的 WAL/SHM 文件。[WebUI 配置备份](webui.zh-CN.md#数据与备份)仅包含控制库。
+2. 如需更新源码或 Compose 文件，请确保工作区干净且 `origin` 指向 `LX2000WASD/codebuddy2api`。以下命令也适用于从旧 `main` 切到本分支：
 
-修改 `.env` 后重新执行对应的 `docker compose up -d` 以重建配置发生变化的容器。更新本地源码后需重新构建；使用发布镜像时选择并拉取新版本。仅执行 `docker compose restart` 不会应用新的环境变量。保留数据目录即可保留登录状态。
+   ```bash
+   git fetch origin && git switch local/main && git merge --ff-only origin/local/main
+   ```
+
+3. 保留原数据路径。用[已发布镜像](#使用已发布镜像)时，按需更换固定标签，重新拉取并创建容器；用[源码构建](#构建当前源码)时，重新构建并创建容器；[本地 Python 运行](#本地-python-运行)则同步依赖、重新构建 WebUI 并重启。
+4. [验证服务](#验证)并检查账号和模型是否可用。降级前请先阅读[升级与数据迁移](#升级与数据迁移)。
+
+更新 Git 工作区不会更新正在运行的镜像。修改 `.env` 后请重新执行对应的 `docker compose up` 命令；`docker compose restart` 不会应用新的环境变量。
+
+[WebUI「版本更新」](webui.zh-CN.md#版本更新)列出的是本仓库的 GitHub Releases，不是分支提交或 GHCR 标签。只有提供兼容发布包与校验文件的版本才能安装。原地更新不移动 Git HEAD，容器重建后也会丢失。要跟随 `local/main`，请按上述部署方式升级。
 
 ## 反向代理与 HTTPS
 
@@ -112,9 +126,9 @@ python3 converter.py config migrate --env-file /srv/app/.env --data-dir /srv/app
 python3 converter.py config status --db /srv/app/auth/control.sqlite3   # 只读
 ```
 
-两条命令都先解析 env 文件，再采用其中声明的数据目录（`CODEBUDDY_AUTH_DIR`），`--data-dir`/`--db` 只覆盖解析结果。写入前 `migrate` 会验证目标确实是本项目的控制库（SQLite 魔数、`user_version=3`、`control`/`runtime_state`/`gateway_secrets`/`api_keys`、可解析的 payload、`quick_check`），并在检测到运行中实例的租约或写锁时拒绝；`--force` 只跳过租约提示。部署类键（密钥、监听地址、数据路径）不会迁移。容器内没有 `.env` 文件，改用进程环境变量：
+两条命令都先解析环境文件，再采用其中声明的数据目录（`CODEBUDDY_AUTH_DIR`）；`--data-dir`/`--db` 可覆盖目标。`migrate` 会校验控制库，并在检测到运行中实例的租约或写锁时拒绝写入；`--force` 只跳过租约提示。部署类键（密钥、监听地址、数据路径）不会迁移。v2 控制库需先启动一次新版服务完成 v3 升级，再停机迁移。
 
-v2 控制库必须先由新版服务启动一次并完成 v3 升级，才能执行 `config migrate`。
+Compose 通过环境变量传递配置，不挂载 `.env` 文件：
 
 ```bash
 docker compose stop
@@ -128,13 +142,13 @@ docker compose run --rm --no-deps -e CODEBUDDY_AUTH_DIR=/data/auth \
 
 ### 升级与数据迁移
 
-发布包安装与 Git 工作区可在 WebUI「版本更新」页一键更新或回滚：校验发布包、备份配置库后原地替换程序文件，并按原启动参数重启；见[版本更新](webui.zh-CN.md#版本更新)。手动升级时，先停止网关并备份整个数据目录。首次启动将旧 JSON 会话、冷却、积分/领取、目录和用量状态一次性导入 `control.sqlite3`；原文件保留作备份，不再参与读写。关键数据损坏或迁移失败会阻止启动，请修复或恢复备份，不要删除账本绕过检查。
+按[升级步骤](#升级与重建)操作后，首次启动将旧 JSON 会话、冷却、积分/领取、目录和用量状态一次性导入 `control.sqlite3`；原文件保留作备份，不再参与读写。关键数据损坏或迁移失败会阻止启动，请修复或恢复备份，不要删除账本绕过检查。
 
 SQLite 状态读取或校验失败会阻止启动，不删除会话、不回退为空状态；修复控制库后再启动。仅可重建缓存的写入失败允许保留当前内存数据并告警。
 
 所有运行日志使用 `logs.sqlite3`；旧 `--log` / `CODEBUDDY2API_LOG` 仅提示弃用，不再输出文本文件。初始密码只进入终端或启动输出，审计只保存密钥 ID 而非明文。限制数据目录访问权限；Windows 应使用当前用户的私有目录。
 
-启动会把控制库 schema v2 升级为 v3，并迁移旧默认 key。旧版本无法读取 v3 控制库；降级须在停机后从升级前备份恢复，不能只切代码后复用旧 JSON。升级后发生的领取、派遣或会话撤销不能用过期备份覆盖。
+启动会把控制库 schema v2 升级为 v3，并迁移旧默认 key。[降级](advanced.zh-CN.md#降级与回滚)时选择之前的构建，启动前确认数据库兼容性。旧版本不能读取当前结构时，须停机恢复与其匹配的升级前备份。不要用过期数据覆盖新的领取、派遣或会话撤销记录。
 
 ## 依赖锁定
 
@@ -142,10 +156,11 @@ SQLite 状态读取或校验失败会阻止启动，不删除会话、不回退�
 
 ```bash
 uv lock
-python3 scripts/export_requirements.py
+uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.txt
+python scripts/check_version.py
 ```
 
-有意调整依赖时使用 `uv add`/`uv remove`，然后导出并核对锁定文件。日常启动使用 `--locked`，不会升级任何包。元数据与当前 `VERSION` 保持一致；发版必须同时更新两处版本字段。pip/Docker 仍要求哈希匹配与二进制 wheel，不要关闭这些校验。
+仅在维护依赖或发行元数据时执行以上命令，日常启动无需执行。核对两个生成文件，保持 `pyproject.toml` 与 [VERSION](../VERSION) 一致，并用 `scripts/check_version.py` 检查元数据；发行标签格式须为 `v<VERSION>`。保留 pip 和 Docker 的哈希校验与二进制 wheel 要求。
 
 Docker 构建所用的前端、Node 与 Python 镜像均按多平台摘要锁定。刷新它们时保留 `linux/amd64` 与 `linux/arm64` 支持并验证构建。锁定只能防止漂移，不能免疫未来漏洞；安全更新仍需评审后刷新。
 
@@ -182,4 +197,6 @@ docker run -d --name codebuddy2api -p 127.0.0.1:8787:8787 \
 
 ## 验证
 
-`curl http://127.0.0.1:8787/health` 应返回 `{"status":"ok"}`。它只表示存活，不代表账号或模型可用；请在 WebUI 中查看。API 接入见[客户端配置](clients.zh-CN.md)，错误与重试边界见[进阶参考](advanced.zh-CN.md)。
+- `curl http://127.0.0.1:8787/health` 应返回 `{"status":"ok"}`，只说明进程能响应。
+- `curl -i http://127.0.0.1:8787/healthz` 无需鉴权即可检查账号池。默认响应头含 `X-Service: codebuddy2api`。至少有一个就绪账号时返回 HTTP 200；尚未添加账号时返回 HTTP 503 属于正常现象。
+- 使用[客户端密钥](clients.zh-CN.md#通用设置)请求 `GET /v1/models` 查看实际可用的模型。错误与重试边界见[故障与重试](advanced.zh-CN.md#故障与重试)。

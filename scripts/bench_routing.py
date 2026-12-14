@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import statistics
 import sys
 import tempfile
@@ -82,7 +81,7 @@ def build(converter, credits_mod, count: int, root: Path):
     return pool
 
 
-def measure(converter, perf_metrics, case, operation, repeat):
+def measure(perf_metrics, case, operation, repeat):
     """Run one case and return wall-clock milliseconds plus per-op counters."""
     times = []
     counters = {}
@@ -99,15 +98,17 @@ def measure(converter, perf_metrics, case, operation, repeat):
 
 
 def run(converter, credits_mod, perf_metrics, count, repeat, model):
+    def record(case, operation):
+        rows.append(measure(perf_metrics, case, operation, repeat))
+
     temporary = tempfile.TemporaryDirectory()
     root = Path(temporary.name)
-    pool = build(converter, credits_mod, count, root)
     rows = []
+    control = None
     try:
-        control = None
-        rows.append(measure(converter, perf_metrics, "pick", lambda: pool.pick("session", model), repeat))
-        rows.append(measure(converter, perf_metrics, "headers_for",
-                            lambda: pool.headers_for(None, model), repeat))
+        pool = build(converter, credits_mod, count, root)
+        record("pick", lambda: pool.pick("session", model))
+        record("headers_for", lambda: pool.headers_for(None, model))
         ledger = converter.CONFIG["ledger"]
         churn_cid = pool.entries()[0]["id"]
         churn_paths = [entry["id"] for entry in pool.entries()[:max(1, count // 10)]]
@@ -122,26 +123,32 @@ def run(converter, credits_mod, perf_metrics, count, repeat, model):
             pool.pick("session", model)
         cm = pool.pick("cooldown", model)
         pool.note_status(cm, 429, model=model)
-        try:
-            rows.append(measure(converter, perf_metrics, "pick + cooldown", lambda: pool.pick("session", model), repeat))
-        finally:
-            converter.CONFIG["model_cache"] = None
+        record("pick + cooldown", lambda: pool.pick("session", model))
         tried = frozenset(entry["cm"] for entry in pool.entries()[:max(1, count // 10)])
-        rows.append(measure(converter, perf_metrics, "pick + tried",
-                            lambda: pool.pick("session", model, tried=tried), repeat))
-        limit = converter.CONFIG["max_inflight_per_account"]
-        converter.CONFIG["max_inflight_per_account"] = 1
+        record("pick + tried", lambda: pool.pick("session", model, tried=tried))
 
         def saturated():
             try:
                 pool.pick("session", model, with_capacity=True)
-            except Exception:
-                pass  # Only the ranking work is measured; the refusal itself is free.
-        rows.append(measure(converter, perf_metrics, "pick + capacity full", saturated, repeat))
-        converter.CONFIG["max_inflight_per_account"] = limit
-        rows.append(measure(converter, perf_metrics, "current_models", converter.current_models, repeat))
-        rows.append(measure(converter, perf_metrics, "current_model_details", converter.current_model_details, repeat))
-        rows.append(measure(converter, perf_metrics, "pick + revision churn", churned, repeat))
+            except converter.HTTPException as error:
+                if error.detail["error"]["code"] != "credential_concurrency_limit":
+                    raise
+            else:
+                raise RuntimeError(f"No capacity rejection for {model}; check model and account count")
+
+        limit = converter.CONFIG["max_inflight_per_account"]
+        leases = [pool._capacity.acquire(pool._capacity_key(entry), 1, entry["cm"], entry["generation"])
+                  for entry in pool.entries()]
+        try:
+            converter.CONFIG["max_inflight_per_account"] = 1
+            record("pick + capacity full", saturated)
+        finally:
+            converter.CONFIG["max_inflight_per_account"] = limit
+            for lease in leases:
+                lease.release()
+        record("current_models", converter.current_models)
+        record("current_model_details", converter.current_model_details)
+        record("pick + revision churn", churned)
         from app.api_keys import KeyStore
         from app.control_store import ControlStore
         control = ControlStore(root / "control.sqlite3")
@@ -155,7 +162,7 @@ def run(converter, credits_mod, perf_metrics, count, repeat, model):
         def authenticated():
             for _ in range(1000):
                 keys.authenticate(auth_scope, auth_config, count_rpm=True)
-        rows.append(measure(converter, perf_metrics, "api key auth x1000", authenticated, repeat))
+        record("api key auth x1000", authenticated)
     finally:
         if control is not None:
             control.close()
@@ -173,7 +180,6 @@ def main(argv=None):
     parser.add_argument("--model", default="glm-5.3-flash", help="routed model to benchmark")
     parser.add_argument("--json", action="store_true", help="print JSON instead of a table")
     args = parser.parse_args(argv)
-    os.environ.setdefault("CODEBUDDY_AUTH_DIR", tempfile.mkdtemp(prefix="bench-auth-"))
     import converter
     from app import perf_metrics, credits as credits_mod
     report = {}

@@ -2,13 +2,14 @@
 
 [Home](../README.md) · [简体中文](development.zh-CN.md)
 
-The preview service runs the real gateway against a simulated CodeBuddy / WorkBuddy upstream. It needs no account and holds no real credentials, yet every page of the WebUI and every API answers, so you can work on the interface, debug clients and give demos.
+The preview runs the real gateway against a simulated CodeBuddy / WorkBuddy upstream. Use it for interface work, client debugging and demos without real accounts or credentials.
 
 ## Start
 
+From the root of a [`local/main` checkout](../README.md#quick-start), use Python 3.12+ and uv. No `.env` or production data is needed.
+
 ```bash
-uv run --locked --no-build python -B -m preview                   # http://127.0.0.1:8790, key: preview
-uv run --locked --no-build python -B -m preview --port 8790 --data-dir /tmp/cb-preview
+uv run --locked --no-build python -B -m preview
 ```
 
 | Option | Default | Purpose |
@@ -20,12 +21,17 @@ uv run --locked --no-build python -B -m preview --port 8790 --data-dir /tmp/cb-p
 | `--reset-hours` | `0` (never) | Exit after this many hours so a supervisor restarts with fresh data |
 | other options | — | Passed to the gateway unchanged, such as `--admin-allowed-origins` |
 
-Open `http://127.0.0.1:8790/dashboard` and sign in as `admin` with password `preview` (or your `--api-key` value). API clients use that value as the external admin key. The preview also seeds standard keys demonstrating expiry, IP and model restrictions. For hot reload while editing the frontend, keep the preview running and start the dev server against it:
+If `web/dist` is [built](deployment.md#local-python-setup), open `http://127.0.0.1:8790/dashboard`. For a fresh checkout or hot reload, keep the preview running and use Node.js 24 and the `vp` CLI pinned by `vite-plus` in [web/package.json](../web/package.json) in a second terminal:
 
 ```bash
 cd web
+vp install --frozen-lockfile
 CODEBUDDY_WEBUI_PROXY=http://127.0.0.1:8790 vp dev   # http://127.0.0.1:5174
 ```
+
+Sign in as `admin` with password `preview` (or your `--api-key` value). The dev server proxies `/admin` only. Point API clients directly at port `8790` and use the same value as the external admin inference key. The preview also seeds standard keys demonstrating expiry, IP and model restrictions.
+
+For offline routing measurements, run `uv run --locked --no-build python -B scripts/bench_routing.py --accounts 10 --repeat 1` from the repository root; the preview server is not required. For dependency changes, see [dependency locks](deployment.md#dependency-locks).
 
 ## What is simulated
 
@@ -62,12 +68,12 @@ Put a directive anywhere in the last user message to steer the simulated model:
 
 `--public` makes the preview safe to share. Direct management writes for media deletion and task refresh, model rules and settings are refused alongside credential transfers, log clearing, archiving and updates. In the WebUI, media deletion and task refresh, media settings, model rules and model guards run in a per-tab in-memory overlay: the browser shows the completed operation, the server keeps its initial state, and a page reload restores that state. `--reset-hours` exits after the given time so the process manager starts over with fresh data. Options the preview does not know pass through to the gateway, such as the trusted management origin a reverse proxy needs.
 
-The published `edge` image already contains the gateway and the WebUI, so mounting this directory is enough:
+Use the fork's gateway and WebUI image with the matching checkout's `preview/` directory mounted read-only. Save the example as `compose.preview.yml` in the repository root, separate from the production Compose file. For a reproducible demo, [pin the image](deployment.md#use-published-images) to the same commit as the checkout.
 
 ```yaml
 services:
   preview:
-    image: ghcr.io/maiphucgiang/codebuddy2api:edge
+    image: ghcr.io/lx2000wasd/codebuddy2api:local
     restart: unless-stopped
     command: ["python3", "-B", "-m", "preview", "--public", "--reset-hours", "6", "--host", "0.0.0.0",
               "--port", "8790", "--admin-allowed-origins", "https://preview.example.com"]
@@ -82,7 +88,7 @@ services:
       - /tmp:size=256m
 ```
 
-Put a TLS reverse proxy in front of `127.0.0.1:8790` and list its public origin in `--admin-allowed-origins`, otherwise the WebUI sign-in fails the Origin check. The demo credentials `admin` / `preview` and the inference key `preview` are public on purpose; share them with the link.
+Replace `https://preview.example.com` with the public origin of your TLS reverse proxy so WebUI sign-in passes the Origin check. Start a separate Compose project with `docker compose -p codebuddy2api-preview -f compose.preview.yml up -d` and proxy to `127.0.0.1:8790`. The demo login `admin` / `preview` and inference key `preview` are public. Never submit real credentials or private content.
 
 ## Isolation
 

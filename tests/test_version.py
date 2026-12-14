@@ -34,6 +34,14 @@ class VersionTests(unittest.TestCase):
                     with self.subTest(ref=ref), self.assertRaises(ValueError):
                         check_version.check_version(ref)
 
+    def test_mismatched_project_version_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "VERSION"
+            path.write_text("1.0.0\n", encoding="utf-8")
+            path.with_name("pyproject.toml").write_text('[project]\nversion = "1.0.1"\n', encoding="utf-8")
+            with patch.object(check_version, "VERSION_FILE", path), self.assertRaisesRegex(ValueError, "pyproject"):
+                check_version.check_version("refs/tags/v1.0.0")
+
     def test_invalid_version_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "VERSION"

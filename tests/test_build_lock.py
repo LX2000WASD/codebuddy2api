@@ -48,11 +48,9 @@ class BuildLockTests(unittest.TestCase):
 
     def test_uv_metadata_and_exported_locks_stay_consistent(self):
         project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-        self.assertEqual(project["version"], (ROOT / "VERSION").read_text().strip())
-        self.assertEqual(direct_requirements(), {canonicalize_name(Requirement(dep).name)
-                                                 for dep in project["dependencies"]})
         lock = tomllib.loads((ROOT / "uv.lock").read_text())
-        packages = {p["name"]: p for p in lock["package"] if p["name"] != project["name"]}
+        packages = {p["name"]: p for p in lock["package"]}
+        self.assertEqual(packages.pop(project["name"])["version"], project["version"])
         exported = set()
         for line in requirement_lines(ROOT / "requirements.txt"):
             requirement, *hashes = re.split(r"\s+--hash=", line)
@@ -113,7 +111,7 @@ class BuildLockTests(unittest.TestCase):
         """Tests run in sequence; the image is built after merge from the WebUI artifact."""
         workflow = yaml.safe_load((ROOT / ".github/workflows/docker.yml").read_text())
         # Documentation-only changes skip the pipeline; YAML 1.1 parses the "on" key as True.
-        docs = ["**.md", "docs/**", "examples/**", "LICENSE"]
+        docs = ["**.md", "docs/**", "LICENSE"]
         for event in ("pull_request", "push"):
             self.assertEqual(workflow[True][event]["paths-ignore"], docs)
         jobs = workflow["jobs"]

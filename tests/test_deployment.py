@@ -5,15 +5,22 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # Allow direct execution.
 
 import ast
+import contextlib
+import json
 import pathlib
 import os
 import re
 import shlex
 import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from textwrap import dedent
+
+import httpx
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +85,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(values["CODEBUDDY2API_" + env_key], str(RUNTIME_DEFAULTS[config_key]))
         self.assertEqual(values["CODEBUDDY2API_KEY"], "")
         self.assertEqual(values["CODEBUDDY2API_BIND"], "127.0.0.1")
-        # The template leaves the image commented so Compose falls back to the published latest tag.
+        # Leave the image unset so Compose chooses the fork's default.
         self.assertNotIn("CODEBUDDY2API_IMAGE", values)
         self.assertEqual(values["CODEBUDDY2API_AUTH_PATH"], "./auth")
         self.assertNotIn("CODEBUDDY2API_AUTO_TRIAL", values)
@@ -88,23 +95,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("CODEBUDDY2API_RESPONSES_PROJECTION_MODE", values)
         self.assertNotIn("CODEBUDDY2API_RESPONSES_PROJECTION_MAX_BYTES", values)
 
-    def test_admin_origins_stay_optional_through_dotenv(self):
+    def test_optional_settings_stay_in_dotenv(self):
         compose = (ROOT / "docker-compose.yml").read_text()
         example = (ROOT / ".env.example").read_text()
-        self.assertIn("env_file:", compose)
-        for key in ("CODEBUDDY2API_ADMIN_ORIGINS",):
+        for key in ("CODEBUDDY2API_ADMIN_ORIGINS", "CODEBUDDY2API_RESPONSES_PROJECTION_MODE",
+                    "CODEBUDDY2API_RESPONSES_PROJECTION_MAX_BYTES"):
             with self.subTest(key=key):
-                # .env decides these; leaving them out keeps the WebUI authoritative.
+                # Omitted settings leave the WebUI authoritative.
                 self.assertNotIn(key + ":", compose)
                 self.assertRegex(example, rf"(?m)^# {key}=")
-
-    def test_responses_projection_stays_optional_through_dotenv(self):
-        compose = (ROOT / "docker-compose.yml").read_text()
-        example = (ROOT / ".env.example").read_text()
-        for key in ("CODEBUDDY2API_RESPONSES_PROJECTION_MODE",
-                    "CODEBUDDY2API_RESPONSES_PROJECTION_MAX_BYTES"):
-            self.assertNotIn(key + ":", compose)
-            self.assertRegex(example, rf"(?m)^# {key}=")
 
     def test_docker_copies_and_allows_all_local_runtime_imports(self):
         files = docker_sources()
@@ -180,7 +179,53 @@ class DeploymentTests(unittest.TestCase):
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_compose_loads_dotenv_and_defaults_to_the_latest_image(self):
+    def test_image_default_starts_without_key_and_creates_admin_account(self):
+        """Exercise the shipped no-TTY command with disposable state and an ephemeral port."""
+        lines = (ROOT / "Dockerfile").read_text().splitlines()
+        command = json.loads(next(line[4:] for line in lines if line.startswith("CMD ")))
+        self.assertEqual(command, ["python3", "converter.py", "--host", "0.0.0.0", "--port", "8787",
+                                   "--skip-check", "--desensitize"])
+        self.assertIn("ENV CODEBUDDY2API_ALLOW_OPEN_NOAUTH=true", lines)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
+            env.update(HOME=directory, USERPROFILE=directory, TMPDIR=directory, TEMP=directory,
+                       CODEBUDDY_AUTH_DIR=str(root / "auth"), CODEBUDDY2API_ALLOW_OPEN_NOAUTH="true",
+                       PYTHONDONTWRITEBYTECODE="1")
+            process = subprocess.Popen(
+                [sys.executable, "-B", str(ROOT / command[1]), *command[2:], "--port", str(port)],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                with httpx.Client(base_url=f"http://127.0.0.1:{port}", transport=httpx.HTTPTransport(retries=5),
+                                  timeout=5, trust_env=False) as client:
+                    self.assertEqual(client.get("/health").json(), {"status": "ok"})
+                    session = client.get("/admin/session")
+                    self.assertEqual(session.status_code, 200)
+                    self.assertEqual(session.json(), {"authenticated": False, "csrf_token": None})
+                    self.assertEqual(client.get("/v1/models").status_code, 200)
+                with contextlib.closing(sqlite3.connect(root / "auth/control.sqlite3")) as db:
+                    self.assertEqual(db.execute("SELECT name FROM gateway_secrets").fetchall(), [("admin_account",)])
+            finally:
+                if process.poll() is None:
+                    if os.name == "posix":
+                        process.send_signal(signal.SIGINT)
+                    else:
+                        process.terminate()
+                try:
+                    output, error = process.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=5)
+                    self.fail("Owned no-auth fixture did not shut down")
+            # Do not include the generated admin password in assertion failures.
+            self.assertFalse(b"cb-" in output or b"cb-" in error, "Unexpected API key in startup output")
+
+    def test_compose_loads_dotenv_and_defaults_to_the_fork_image(self):
         text = (ROOT / "docker-compose.yml").read_text()
         self.assertIn('version: "3.8"', text)
         # The whole .env reaches the container and a missing file stays valid.
@@ -196,15 +241,12 @@ class DeploymentTests(unittest.TestCase):
                          ["CODEBUDDY_AUTH_DIR", "CODEBUDDY2API_ALLOW_OPEN_NOAUTH"])
         # The image CMD owns the listener flags, so Compose does not restate the command.
         self.assertNotIn("command:", text)
-        dockerfile = (ROOT / "Dockerfile").read_text()
-        self.assertIn('CMD ["python3", "converter.py", "--host", "0.0.0.0", "--port", "8787", '
-                      '"--skip-check", "--desensitize"]', dockerfile)
         for filename in ("README.md", "README.zh-CN.md"):
             doc = (ROOT / filename).read_text()
             self.assertIn("cp .env.example .env", doc)
             self.assertIn("docker compose pull", doc)
             self.assertIn("docker compose up -d --no-build", doc)
-            self.assertIn("ghcr.io/maiphucgiang/codebuddy2api:latest", doc)
+            self.assertIn("ghcr.io/lx2000wasd/codebuddy2api:local", doc)
             self.assertNotIn("docker compose build", doc)
             self.assertNotRegex(doc, r"\bdocker-compose\s")
 

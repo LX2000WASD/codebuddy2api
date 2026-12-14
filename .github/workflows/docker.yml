@@ -4,11 +4,11 @@ name: Docker images
 on:
   pull_request:
     branches: [main]
-    paths-ignore: ['**.md', 'docs/**', 'examples/**', 'LICENSE']
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   push:
     branches: [main]
     tags: ['v*.*.*']
-    paths-ignore: ['**.md', 'docs/**', 'examples/**', 'LICENSE']
+    paths-ignore: ['**.md', 'docs/**', 'LICENSE']
   workflow_dispatch:
 
 permissions:

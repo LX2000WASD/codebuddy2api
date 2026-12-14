@@ -17,8 +17,8 @@ uv run python -B tests/test_routing_scheduler.py    # one test file (each file i
 uv run python -B tests/test_version.py VersionTests.test_matching_tag   # one test case
 for s in tests/test_*.py; do uv run python -B "$s"; done                # full suite, as CI runs it
 uv run python -B -m pytest -q tests/                # pytest also works
-python scripts/check_version.py                     # validate VERSION and the release tag
-python scripts/export_requirements.py               # regenerate requirements.txt from uv.lock
+python scripts/check_version.py                     # check VERSION, pyproject.toml and the release tag
+uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.txt
 ```
 
 Tests are offline: they mock the upstream and must never open real upstream connections. Every test file starts with `sys.path.insert(...)` so it can be run directly; keep that in new test files.
@@ -40,8 +40,8 @@ vp exec playwright test -c playwright.integration.config.ts   # against the real
 ## Releases and dependencies
 
 - `VERSION` is the source of truth. `pyproject.toml` `version` must match it, and release tags must be exactly `v<VERSION>` (stable semver only). `tests/test_version.py` and CI enforce this.
-- `requirements.txt` is generated from `uv.lock` and is hash-pinned; Docker and CI install it with `--require-hashes --only-binary=:all:`. Don't edit it by hand: change `pyproject.toml`, run `uv lock`, then run `scripts/export_requirements.py`.
-- CI (`.github/workflows/docker.yml`) runs the backend tests, then the WebUI checks and Playwright. It builds the multi-arch GHCR image only for pushes to main (`edge`) and for version tags (the version tag plus `latest`). Changes that touch only documentation skip CI.
+- `requirements.txt` is generated from `uv.lock` and is hash-pinned; Docker and CI install it with `--require-hashes --only-binary=:all:`. After a dependency change, run `uv lock`, check the version and run the export command above.
+- This fork ships from `local/main`. `.github/workflows/build-local-image.yml` runs the backend scripts and builds the full Dockerfile (including WebUI checks) for `:local` and `:local-<sha>`. Do not substitute upstream images for fork deployments. `.github/workflows/docker.yml` is the separate `main`/release pipeline.
 
 ## Architecture
 
@@ -50,7 +50,7 @@ vp exec playwright test -c playwright.integration.config.ts   # against the real
 - `CredentialManager` (one `.info` credential plus token refresh) and `CredentialPool` (account selection, cooldowns, model and site blocks).
 - The inference routes: `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/models`, `/v1/search`, `/v1/fetch` and `/v1/mcp`. `app/server_tools.py` adapts protocol server-side web tools (`web_search_*`, `web_fetch_*`, `web_search`, `web_search_options`) into gateway-executed tools and drives the extra upstream rounds.
 - The legacy `/admin/*` credential routes.
-- Stream failover (`_StreamFailure`, `_DeferredStreamResponse`), which holds back the response status until the upstream proves healthy.
+- Shared pre-response routing for streaming and non-streaming requests. `app/response_lifecycle.py` defers HTTP 200 until the first segment and handles cancellation and generator cleanup.
 - The background housekeeping and automation threads, started from `main()`.
 
 Chat Completions is the internal canonical format. `app/adapters/` translates Responses and Anthropic requests to Chat and back:
@@ -76,7 +76,7 @@ Tests and `tests/webui_fixture.py` call the same functions to build isolated ins
 - `catalog_probe`, `catalog_index` and `model_catalog_view` merge the per-account model catalogs into public model IDs.
 - `routing_scheduler` picks an account for each request.
 - `model_rates`, `rate_measurement` and `credits` track billing.
-- `benchmarks/bench_routing.py` is an offline benchmark for these hot paths.
+- `scripts/bench_routing.py` is an offline benchmark for these hot paths.
 
 **Account automation** applies to personal accounts only; enterprise accounts are excluded. The modules are `checkin`, `travel`, `buddy` and `buddy_task`, `growth_tasks`, `growth_chains` and `growth_events`, `trial_rewards` and `trial_management`, and `daily_chat`. They run as background threads or as `background_jobs`, whose progress shows in the WebUI.
 

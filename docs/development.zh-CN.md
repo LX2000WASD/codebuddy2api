@@ -2,13 +2,14 @@
 
 [首页](../README.zh-CN.md) · [English](development.md)
 
-预览服务用真实网关对接一个模拟的 CodeBuddy / WorkBuddy 上游。它不需要账号、不含任何真实凭证，但 WebUI 的每个页面和每个 API 都能正常响应，适合开发界面、调试客户端和做演示。
+预览服务用真实网关对接模拟的 CodeBuddy / WorkBuddy 上游，无需真实账号和凭证，适合开发界面、调试客户端和做演示。
 
 ## 启动
 
+在 [`local/main` 工作区](../README.zh-CN.md#快速开始)根目录使用 Python 3.12+ 和 uv 启动，无需 `.env` 或生产数据。
+
 ```bash
-uv run --locked --no-build python -B -m preview                   # http://127.0.0.1:8790，密钥 preview
-uv run --locked --no-build python -B -m preview --port 8790 --data-dir /tmp/cb-preview
+uv run --locked --no-build python -B -m preview
 ```
 
 | 参数 | 默认值 | 作用 |
@@ -20,12 +21,17 @@ uv run --locked --no-build python -B -m preview --port 8790 --data-dir /tmp/cb-p
 | `--reset-hours` | `0`（不重置） | 运行指定小时后退出，由进程管理器用全新数据重启 |
 | 其他参数 | — | 原样传给网关，例如 `--admin-allowed-origins` |
 
-打开 `http://127.0.0.1:8790/dashboard`，使用账号 `admin` 和密码 `preview`（或 `--api-key` 的设置值）登录；API 客户端把该值作为外部管理密钥。预览还预置了分别展示过期、IP 和模型限制的三个普通密钥。修改前端需要热更新时，保持预览服务运行，再让开发服务器代理到它：
+如果已[构建](deployment.zh-CN.md#本地-python-运行) `web/dist`，直接打开 `http://127.0.0.1:8790/dashboard`。首次获取源码或需要热更新时，保持预览服务运行，另开终端使用 Node.js 24 和 [web/package.json](../web/package.json) 中 `vite-plus` 锁定的 `vp` CLI：
 
 ```bash
 cd web
+vp install --frozen-lockfile
 CODEBUDDY_WEBUI_PROXY=http://127.0.0.1:8790 vp dev   # http://127.0.0.1:5174
 ```
+
+使用账号 `admin` 和密码 `preview`（或 `--api-key` 的设置值）登录。开发服务器只代理 `/admin`。API 客户端应直连 `8790` 端口，使用相同的值作为外部管理推理密钥。预览还预置了展示过期、IP 和模型限制的普通密钥。
+
+离线测量路由性能时，在仓库根目录运行 `uv run --locked --no-build python -B scripts/bench_routing.py --accounts 10 --repeat 1`，无需启动预览服务。修改依赖见[依赖锁定](deployment.zh-CN.md#依赖锁定)。
 
 ## 模拟范围
 
@@ -62,12 +68,12 @@ CODEBUDDY_WEBUI_PROXY=http://127.0.0.1:8790 vp dev   # http://127.0.0.1:5174
 
 `--public` 让预览服务可以公开分享。直接删除媒体、刷新视频任务、修改模型规则或设置的写请求会被拒绝，凭证导入导出、日志清理、归档和更新也仍受限制。WebUI 中的媒体删除、视频任务刷新、媒体设置、模型规则和模型开关则在当前标签页的内存中完成：浏览器能看到完整操作结果，服务器保持初始状态，刷新页面即恢复。`--reset-hours` 会在指定时间后退出，由进程管理器用全新数据重新启动。预览服务不认识的参数会原样传给网关，例如反向代理需要的受信任管理来源。
 
-发布的 `edge` 镜像已包含网关和 WebUI，只需挂载本目录：
+使用本分支自带网关与 WebUI 的镜像，只读挂载对应工作区的 `preview/` 目录。将以下示例另存为仓库根目录下的 `compose.preview.yml`，与生产 Compose 文件分开。要复现同一套演示，请将[镜像固定](deployment.zh-CN.md#使用已发布镜像)到与工作区相同的提交。
 
 ```yaml
 services:
   preview:
-    image: ghcr.io/maiphucgiang/codebuddy2api:edge
+    image: ghcr.io/lx2000wasd/codebuddy2api:local
     restart: unless-stopped
     command: ["python3", "-B", "-m", "preview", "--public", "--reset-hours", "6", "--host", "0.0.0.0",
               "--port", "8790", "--admin-allowed-origins", "https://preview.example.com"]
@@ -82,7 +88,7 @@ services:
       - /tmp:size=256m
 ```
 
-在 `127.0.0.1:8790` 前面放一个启用 TLS 的反向代理，并把它的公网来源写进 `--admin-allowed-origins`，否则 WebUI 登录会被 Origin 校验拒绝。演示账号 `admin`、密码 `preview` 和推理密钥 `preview` 本就是公开的，随链接一起提供即可。
+将 `https://preview.example.com` 换成 TLS 反向代理的公网来源，以通过 WebUI 登录的 Origin 校验。使用 `docker compose -p codebuddy2api-preview -f compose.preview.yml up -d` 启动独立的 Compose 项目，反代指向 `127.0.0.1:8790`。演示账号 `admin`、密码 `preview` 和推理密钥 `preview` 均公开，请勿提交真实凭证或私密内容。
 
 ## 隔离
 
